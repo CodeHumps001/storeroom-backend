@@ -1,6 +1,7 @@
 import { Response } from "express";
 import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
+import { getBranchScope } from "../lib/branchScope";
 
 const MAX_ROWS = 1000;
 
@@ -48,6 +49,8 @@ const bulkUpdateProducts = async (req: AuthenticatedRequest, res: Response) => {
     }
 
     const orgId = req.user.organizationId;
+    const branchScope = getBranchScope(req);
+    if (!branchScope) return res.status(403).json({ status: "failed", message: "Branch access denied" });
     const ids = updates
       .map((u: any) => u?.id)
       .filter((id: unknown): id is string => typeof id === "string");
@@ -128,14 +131,36 @@ const bulkUpdateProducts = async (req: AuthenticatedRequest, res: Response) => {
       });
     }
 
-    await prisma.$transaction(
-      valid.map((v) =>
-        prisma.product.update({
-          where: { id: v.id, organizationId: orgId },
-          data: v.data,
-        }),
-      ),
-    );
+    const hasQuantityChanges = valid.some((row) => row.data.quantity !== undefined);
+    if (hasQuantityChanges && !branchScope.branchId) {
+      return res.status(400).json({
+        status: "failed",
+        message: "Select one branch before changing stock quantities",
+      });
+    }
+    if (hasQuantityChanges) {
+      const branch = await prisma.branch.findFirst({
+        where: { id: branchScope.branchId!, organizationId: orgId, isActive: true },
+        select: { id: true },
+      });
+      if (!branch) return res.status(403).json({ status: "failed", message: "Select an accessible active branch" });
+    }
+    await prisma.$transaction(async (tx) => {
+      for (const row of valid) {
+        const { quantity, ...productData } = row.data;
+        await tx.product.update({
+          where: { id: row.id, organizationId: orgId },
+          data: productData,
+        });
+        if (quantity !== undefined && branchScope.branchId) {
+          await tx.branchStock.upsert({
+            where: { productId_branchId: { productId: row.id, branchId: branchScope.branchId } },
+            create: { productId: row.id, branchId: branchScope.branchId, quantity },
+            update: { quantity },
+          });
+        }
+      }
+    });
 
     res.status(200).json({
       status: "success",

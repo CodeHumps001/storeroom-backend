@@ -32,7 +32,7 @@ export type DiscountInput = {
   couponCode?: string | null;
   manual?: ManualDiscountInput | null;
 };
-export type PricingUser = { organizationId: string; role: "OWNER" | "CASHIER" };
+export type PricingUser = { organizationId: string; role: "OWNER" | "CASHIER" | "BRANCH_MANAGER" | "SUPER_ADMIN" };
 
 export type PricedLine = {
   productId: string;

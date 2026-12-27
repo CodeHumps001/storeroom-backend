@@ -4,6 +4,8 @@ import bcrypt from "bcrypt";
 import crypto from "crypto";
 import jwt, { SignOptions } from "jsonwebtoken";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
+import { getPlanConfig } from "../lib/subscription";
+import { getOrganizationEntitlements } from "../lib/subscription";
 
 //register organization + user
 const authRegister = async (req: Request, res: Response) => {
@@ -17,7 +19,6 @@ const authRegister = async (req: Request, res: Response) => {
       name,
       email,
       password,
-      role,
     } = req.body;
 
     // 2. Check if user email already exists
@@ -32,6 +33,7 @@ const authRegister = async (req: Request, res: Response) => {
     const hashPassword = await bcrypt.hash(password, 10);
 
     // 4. Create Organization + User together in one DB transaction
+    const config = await getPlanConfig();
     const organizationProfile = await prisma.organization.create({
       data: {
         organizationName,
@@ -41,13 +43,21 @@ const authRegister = async (req: Request, res: Response) => {
         plan: "FREE",
         subscriptionStatus: "ACTIVE",
         trialStart: new Date(),
-        trialEnd: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+          trialEnd: new Date(Date.now() + config.trialLengthDays * 24 * 60 * 60 * 1000),
+          branches: {
+            create: {
+              name: "Main Branch",
+              location,
+              isMainBranch: true,
+            },
+          },
         users: {
           create: {
             name,
             email,
             password: hashPassword,
             role: "OWNER",
+              allBranchesAccess: true,
           },
         },
       },
@@ -64,7 +74,8 @@ const authRegister = async (req: Request, res: Response) => {
       {
         userId: organizationProfile.users[0].id,
         organizationId: organizationProfile.id,
-        role,
+        role: "OWNER",
+        allBranchesAccess: true,
       } as object,
       process.env.JWT_SECRET as string,
       options,
@@ -113,6 +124,8 @@ const authLogin = async (req: Request, res: Response) => {
         userId: user.id,
         organizationId: user.organizationId,
         role: user.role,
+        branchId: user.branchId,
+        allBranchesAccess: user.allBranchesAccess,
       } as object,
       process.env.JWT_SECRET as string,
       options,
@@ -142,10 +155,18 @@ const getMe = async (req: AuthenticatedRequest, res: Response) => {
             plan: true,
             subscriptionStatus: true,
             subscriptionExpiry: true,
+            currentPeriodEnd: true,
             trialStart: true,
             trialEnd: true,
+            isSuspended: true,
+            branches: {
+              where: { isActive: true },
+              select: { id: true, name: true, location: true, isMainBranch: true },
+              orderBy: { createdAt: "asc" },
+            },
           },
         },
+        branch: { select: { id: true, name: true } },
       },
     });
 
@@ -158,6 +179,21 @@ const getMe = async (req: AuthenticatedRequest, res: Response) => {
     // Calculate trial status with proper type checking
     const now = new Date();
     const trialEnd = me.organization.trialEnd as Date | null;
+    const paidPeriodEnd =
+      me.organization.currentPeriodEnd ?? me.organization.subscriptionExpiry;
+    if (
+      me.organization.plan === "PRO" &&
+      paidPeriodEnd &&
+      paidPeriodEnd <= now &&
+      (!trialEnd || trialEnd <= now)
+    ) {
+      await prisma.organization.update({
+        where: { id: me.organizationId },
+        data: { plan: "FREE", subscriptionStatus: "EXPIRED" },
+      });
+      me.organization.plan = "FREE";
+      me.organization.subscriptionStatus = "EXPIRED";
+    }
     let isTrialActive = false;
     let daysLeft = 0;
 
@@ -172,12 +208,67 @@ const getMe = async (req: AuthenticatedRequest, res: Response) => {
       );
     }
 
+    if (trialEnd && isTrialActive && daysLeft <= 3) {
+      const noticeStart = new Date(trialEnd.getTime() - 3 * 86400000);
+      const existing = await prisma.notification.findFirst({
+        where: {
+          organizationId: me.organizationId,
+          type: "SUBSCRIPTION",
+          title: "Free trial ending soon",
+          createdAt: { gte: noticeStart },
+        },
+        select: { id: true },
+      });
+      if (!existing) {
+        await prisma.notification.create({
+          data: {
+            organizationId: me.organizationId,
+            userId: me.id,
+            type: "SUBSCRIPTION",
+            title: "Free trial ending soon",
+            message: `Your Storeroom trial ends in ${daysLeft} day(s). Upgrade to keep Pro features.`,
+            link: "/settings",
+          },
+        });
+      }
+    } else if (trialEnd && !isTrialActive && trialEnd <= now) {
+      const existing = await prisma.notification.findFirst({
+        where: {
+          organizationId: me.organizationId,
+          type: "SUBSCRIPTION",
+          title: "Free trial ended",
+          createdAt: { gte: trialEnd },
+        },
+        select: { id: true },
+      });
+      if (!existing) {
+        await prisma.notification.create({
+          data: {
+            organizationId: me.organizationId,
+            userId: me.id,
+            type: "SUBSCRIPTION",
+            title: "Free trial ended",
+            message: "Your store is now using Free plan limits. Existing inventory and branches are unchanged.",
+            link: "/settings",
+          },
+        });
+      }
+    }
+
     const { password: _, ...safeMe } = me;
+    const entitlements = await getOrganizationEntitlements(me.organizationId);
 
     res.status(200).json({
       status: "success",
       data: {
         ...safeMe,
+        entitlements: {
+          effectivePlan: entitlements.pro ? "PRO" : "FREE",
+          productLimit: entitlements.productLimit,
+          branchLimit: entitlements.branchLimit,
+          staffLimit: entitlements.staffLimit,
+          suspended: entitlements.suspended,
+        },
         trial: {
           isActive: isTrialActive,
           daysLeft: daysLeft,

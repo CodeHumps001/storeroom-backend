@@ -2,9 +2,9 @@ import { Response } from "express";
 import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { generateBarcodes } from "../lib/barcodeGenerator";
+import { getOrganizationEntitlements } from "../lib/subscription";
 
 const MAX_ROWS = 1000;
-const FREE_PRODUCT_LIMIT = 50;
 
 type Row = {
   name: string;
@@ -24,18 +24,6 @@ const toNum = (v: unknown) =>
  * NOTE: mirrors the frontend rule (FREE plan with no active trial => 50 max).
  * If your lib/checkLimit.ts differs, change this function to match it.
  */
-async function remainingSlots(orgId: string) {
-  const org = await prisma.organization.findUnique({
-    where: { id: orgId },
-    select: { plan: true, trialEnd: true },
-  });
-  const onTrial = !!org?.trialEnd && org.trialEnd > new Date();
-  if (org?.plan !== "FREE" || onTrial) return Infinity;
-
-  const count = await prisma.product.count({ where: { organizationId: orgId } });
-  return Math.max(0, FREE_PRODUCT_LIMIT - count);
-}
-
 /**
  * POST /products/bulk-import
  * body: { products: [{ name, category, costPrice, sellingPrice, quantity, barcode }], createMissingCategories?: boolean }
@@ -143,7 +131,14 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
       });
     }
 
-    const slots = await remainingSlots(orgId);
+    const entitlements = await getOrganizationEntitlements(orgId);
+    if (entitlements.suspended) {
+      return res.status(403).json({ status: "failed", message: "This store is suspended. Contact Storeroom support." });
+    }
+    const currentCount = await prisma.product.count({ where: { organizationId: orgId } });
+    const slots = entitlements.productLimit === null
+      ? Infinity
+      : Math.max(0, entitlements.productLimit - currentCount);
     if (valid.length > slots) {
       return res.status(403).json({
         status: "failed",
@@ -168,7 +163,7 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
           const cat = await tx.category.create({ data: { name, organizationId: orgId } });
           categoryIdByName.set(key, cat.id);
         }
-        const result = await tx.product.createMany({
+        const createdProducts = await tx.product.createManyAndReturn({
           data: valid.map((r, i) => ({
             name: r.name,
             categoryId: categoryIdByName.get(r.category.toLowerCase())!,
@@ -178,8 +173,26 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
             barcode: r.barcode || generatedBarcodes[generatedIndex++],
             organizationId: orgId,
           })),
+          select: { id: true, name: true, quantity: true },
         });
-        return result.count;
+        const branches = await tx.branch.findMany({
+          where: { organizationId: orgId, isActive: true },
+          select: { id: true, isMainBranch: true },
+        });
+        if (createdProducts.length && branches.length) {
+          await tx.branchStock.createMany({
+            data: createdProducts.flatMap((product) =>
+              branches.map((branch) => ({
+                productId: product.id,
+                branchId: branch.id,
+                quantity: branch.isMainBranch
+                  ? product.quantity
+                  : 0,
+              })),
+            ),
+          });
+        }
+        return createdProducts.length;
       },
       { timeout: 30000 },
     );

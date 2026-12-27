@@ -20,7 +20,7 @@ export async function generateBarcode(): Promise<string> {
     for (let i = 0; i < 11; i++) body += randomInt(0, 10);
     const code = body + checkDigit(body);
 
-    const taken = await prisma.product.findUnique({
+    const taken = await prisma.product.findFirst({
       where: { barcode: code },
       select: { id: true },
     });

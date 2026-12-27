@@ -6,6 +6,14 @@ import gatingFeature from "../middleware/requirePro";
 const router = express.Router();
 
 router.get(
+  "/dashboard",
+  authMIddleware,
+  gatingFeature,
+  restrictTo("OWNER", "BRANCH_MANAGER"),
+  reportController.getDashboardAnalytics,
+);
+
+router.get(
   "/summary",
   authMIddleware,
   gatingFeature,
@@ -29,8 +37,7 @@ router.get(
 router.get(
   "/low-stock",
   authMIddleware,
-  gatingFeature,
-  restrictTo("OWNER"),
+  restrictTo("OWNER", "BRANCH_MANAGER"),
   reportController.getLowStock,
 );
 

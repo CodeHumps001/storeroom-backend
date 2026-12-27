@@ -20,6 +20,9 @@ import scanRouter from "./routes/scanRoutes";
 import couponRouter from "./routes/couponRoutes";
 import voucherRouter from "./routes/voucherRoutes";
 import publicRouter from "./routes/publicRoutes";
+import branchRouter from "./routes/branchRoutes";
+import notificationRouter from "./routes/notificationRoutes";
+import superAdminRouter from "./routes/superAdminRoutes";
 
 const app = express();
 app.set("trust proxy", 1); // Add this line
@@ -51,6 +54,9 @@ app.use("/api/v1/health", healthRouter);
 app.use("/api/v1/auth", authRouter);
 app.use("/api/v1/categories", categoryRouter);
 app.use("/api/v1/products", productRouter);
+app.use("/api/v1/branches", branchRouter);
+app.use("/api/v1/notifications", notificationRouter);
+app.use("/api/v1/super-admin", superAdminRouter);
 app.use("/api/v1/sales", salesRouter);
 app.use("/api/v1/staff", staffRouter);
 app.use("/api/v1/reports", reportRouter);

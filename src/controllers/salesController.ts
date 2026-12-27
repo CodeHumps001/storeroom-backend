@@ -4,6 +4,8 @@ import prisma from "../lib/prisma";
 import PDFDocument from "pdfkit";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import smsService from "../lib/sms";
+import { getOrganizationEntitlements } from "../lib/subscription";
+import { getBranchScope } from "../lib/branchScope";
 
 const createSale = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) {
@@ -12,8 +14,48 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
 
   try {
     const organizationId = req.user.organizationId;
+    const entitlements = await getOrganizationEntitlements(organizationId);
+    if (entitlements.suspended) {
+      return res.status(403).json({ status: "failed", message: "This store is suspended. Contact Storeroom support." });
+    }
     const userId = req.user.userId;
-    const { items, amountPaid, paymentMethod, customerPhone } = req.body;
+    const {
+      items,
+      amountPaid,
+      paymentMethod: rawPaymentMethod,
+      paymentReference,
+      payments,
+      customerPhone,
+      customerName,
+    } = req.body;
+    const rawBranchId = req.body.branchId || req.header("x-branch-id") || req.user.branchId;
+    const requestedBranchId = rawBranchId === "all" ? null : rawBranchId;
+    const branch = requestedBranchId
+      ? await prisma.branch.findFirst({
+          where: {
+            id: String(requestedBranchId),
+            organizationId,
+            isActive: true,
+            ...(req.user.allBranchesAccess ? {} : { id: req.user.branchId ?? "__none__" }),
+          },
+        })
+      : await prisma.branch.findFirst({
+          where: {
+            organizationId,
+            isMainBranch: true,
+            ...(req.user.allBranchesAccess ? {} : { id: req.user.branchId ?? "__none__" }),
+          },
+        });
+    if (!branch) {
+      return res.status(403).json({ status: "failed", message: "Select an accessible active branch before checkout" });
+    }
+
+    const paymentMethod =
+      rawPaymentMethod === "MOMO" ? "MOBILE_MONEY" : rawPaymentMethod;
+    const acceptedMethods = ["CASH", "MOBILE_MONEY", "CARD", "CREDIT", "SPLIT"];
+    if (!acceptedMethods.includes(paymentMethod)) {
+      return res.status(400).json({ status: "failed", message: "Select a valid payment method" });
+    }
 
     // Step 1: Validate stock for every item
     let totalAmount = 0;
@@ -36,10 +78,13 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
         });
       }
 
-      if (product.quantity < item.quantity) {
+      const stock = await prisma.branchStock.findUnique({
+        where: { productId_branchId: { productId: product.id, branchId: branch.id } },
+      });
+      if (!Number.isInteger(item.quantity) || item.quantity <= 0 || !stock || stock.quantity < item.quantity) {
         return res.status(400).json({
           status: "failed",
-          message: `Not enough stock for ${product.name}. Available: ${product.quantity}`,
+          message: `Not enough stock for ${product.name} at ${branch.name}. Available: ${stock?.quantity ?? 0}`,
         });
       }
 
@@ -52,24 +97,80 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
       });
     }
 
-    if (amountPaid < totalAmount) {
+    const paymentLines = Array.isArray(payments)
+      ? payments.filter((payment: any) => payment && Number.isFinite(Number(payment.amount)) && Number(payment.amount) > 0)
+      : [];
+    const normalizedPaymentMethod = paymentMethod === "SPLIT"
+      ? "SPLIT"
+      : paymentMethod;
+    const totalPaid = normalizedPaymentMethod === "CREDIT"
+      ? 0
+      : normalizedPaymentMethod === "SPLIT"
+        ? paymentLines.reduce((sum: number, payment: any) => sum + Number(payment.amount), 0)
+        : Number(amountPaid ?? 0);
+    if (!Number.isFinite(totalPaid) || totalPaid < 0) {
+      return res.status(400).json({ status: "failed", message: "Enter a valid payment amount" });
+    }
+    if (normalizedPaymentMethod === "SPLIT" && !paymentLines.length) {
+      return res.status(400).json({ status: "failed", message: "Add at least one valid split payment" });
+    }
+    if (
+      normalizedPaymentMethod === "SPLIT" &&
+      paymentLines.some((payment: any) => !["CASH", "MOMO", "MOBILE_MONEY", "CARD"].includes(payment.method))
+    ) {
+      return res.status(400).json({ status: "failed", message: "Split payments must use cash, mobile money or card" });
+    }
+    if (normalizedPaymentMethod === "SPLIT" && totalPaid > totalAmount) {
+      return res.status(400).json({ status: "failed", message: "Split payments cannot exceed the sale total" });
+    }
+    if (totalPaid < totalAmount && (!customerName || !String(customerName).trim())) {
       return res.status(400).json({
         status: "failed",
-        message: "Amount paid is less than total amount",
+        message: "Customer name is required for credit or partial payment",
       });
     }
+    if (totalPaid < totalAmount && !entitlements.pro) {
+      return res.status(403).json({ status: "failed", message: "Credit and partial sales require the PRO plan" });
+    }
+    if (normalizedPaymentMethod === "CASH" && totalPaid < totalAmount) {
+      return res.status(400).json({ status: "failed", message: "Cash received must cover the sale total" });
+    }
+    const paymentStatus = totalPaid >= totalAmount
+      ? "PAID"
+      : totalPaid > 0
+        ? "PARTIAL"
+        : "CREDIT_PENDING";
 
     // Step 2: Create Sale + SaleItems + decrement stock in one transaction
     const sale = await prisma.$transaction(async (tx) => {
-      const change = amountPaid - totalAmount;
+      const change = Math.max(0, totalPaid - totalAmount);
       const newSale = await tx.sale.create({
         data: {
           totalAmount,
-          amountPaid,
+          amountPaid: totalPaid,
           change,
+          changeGiven: change,
           paymentMethod,
+          paymentStatus,
+          paymentReference: paymentReference ? String(paymentReference).trim() : null,
           organizationId,
+          branchId: branch.id,
           userId,
+          ...(normalizedPaymentMethod === "SPLIT"
+            ? {
+                payments: {
+                  create: paymentLines.map((payment: any) => ({
+                    method: payment.method === "MOMO" ? "MOBILE_MONEY" : payment.method,
+                    amount: Number(payment.amount),
+                    reference: payment.reference ? String(payment.reference).trim() : null,
+                  })),
+                },
+              }
+            : {
+                payments: {
+                  create: [{ method: normalizedPaymentMethod, amount: totalPaid, reference: paymentReference || null }],
+                },
+              }),
           items: {
             create: productSnapshots.map((snapshot) => ({
               productId: snapshot.productId,
@@ -79,6 +180,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
           },
         },
         include: {
+          branch: { select: { name: true } },
           items: {
             include: {
               product: true,
@@ -87,12 +189,79 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
         },
       });
 
+      await tx.notification.create({
+        data: {
+          organizationId,
+          branchId: branch.id,
+          type: "SALE",
+          title: "Sale completed",
+          message: `A sale of GHS ${totalAmount.toFixed(2)} was completed at ${branch.name}.`,
+          link: "/reports",
+        },
+      });
+
       for (const snapshot of productSnapshots) {
-        await tx.product.update({
-          where: { id: snapshot.productId },
+        const updated = await tx.branchStock.updateMany({
+          where: {
+            productId: snapshot.productId,
+            branchId: branch.id,
+            quantity: { gte: snapshot.quantity },
+          },
           data: { quantity: { decrement: snapshot.quantity } },
         });
+        if (updated.count !== 1) throw new Error(`Not enough stock for ${snapshot.productName} at ${branch.name}`);
+        const currentStock = await tx.branchStock.findUnique({
+          where: { productId_branchId: { productId: snapshot.productId, branchId: branch.id } },
+          select: { quantity: true, lowStockThreshold: true },
+        });
+        if (currentStock && currentStock.quantity <= currentStock.lowStockThreshold) {
+          await tx.notification.create({
+            data: {
+              organizationId,
+              branchId: branch.id,
+              type: currentStock.quantity === 0 ? "OUT_OF_STOCK" : "LOW_STOCK",
+              title: currentStock.quantity === 0 ? "Product out of stock" : "Low stock alert",
+              message: `${snapshot.productName} has ${currentStock.quantity} unit(s) remaining at ${branch.name}.`,
+              link: "/products",
+            },
+          });
+        }
       }
+      if (totalPaid < totalAmount) {
+        await tx.credit.create({
+          data: {
+            customerName: String(customerName).trim(),
+            customerPhone: customerPhone ? String(customerPhone).trim() : null,
+            amount: totalAmount,
+            amountPaid: totalPaid,
+            isPaid: false,
+            organizationId,
+            branchId: branch.id,
+            saleId: newSale.id,
+            note: `POS sale ${newSale.id}`,
+          },
+        });
+        await tx.notification.create({
+          data: {
+            organizationId,
+            branchId: branch.id,
+            type: "CREDIT_DUE",
+            title: "Credit balance added",
+            message: `${String(customerName).trim()} has an outstanding balance of GHS ${(totalAmount - totalPaid).toFixed(2)}.`,
+            link: "/credits",
+          },
+        });
+      }
+      await tx.notification.create({
+        data: {
+          organizationId,
+          branchId: branch.id,
+          type: "SALE",
+          title: "Sale recorded",
+          message: `GHS ${totalAmount.toFixed(2)} sale recorded by ${req.user!.role} at ${branch.name}.`,
+          link: "/sales",
+        },
+      });
 
       return newSale;
     });
@@ -114,7 +283,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
         const storeName = (
           organization?.organizationName || "Our Store"
         ).toUpperCase();
-        const change = amountPaid - totalAmount;
+        const change = Math.max(0, totalPaid - totalAmount);
         const cashierName = cashier?.name || "Staff";
 
         const itemLines = productSnapshots.map((s) => {
@@ -129,6 +298,8 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
           `Receipt #: ${sale.id.slice(-8).toUpperCase()}`,
           `Date: ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString()}`,
           `Cashier: ${cashierName}`,
+          `Branch: ${branch.name}`,
+          `Payment: ${paymentMethod}`,
           "------------------------------",
           ...itemLines,
           "------------------------------",
@@ -165,6 +336,9 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
       data: sale,
     });
   } catch (err: any) {
+    if (err?.message?.startsWith("Not enough stock for")) {
+      return res.status(409).json({ status: "failed", message: err.message });
+    }
     return res.status(500).json({ status: "failed", message: err.message });
   }
 };
@@ -174,9 +348,14 @@ const getSales = async (req: AuthenticatedRequest, res: Response) => {
     return res.status(401).json({ status: "failed", message: "Unauthorized" });
   }
   try {
+    const branchScope = getBranchScope(req);
+    if (!branchScope) return res.status(403).json({ status: "failed", message: "Branch access denied" });
     const sales = await prisma.sale.findMany({
-      where: { organizationId: req.user.organizationId },
-      include: { items: true },
+      where: {
+        organizationId: req.user.organizationId,
+        ...(branchScope.branchId ? { branchId: branchScope.branchId } : {}),
+      },
+      include: { items: true, branch: { select: { name: true } }, payments: true },
     });
 
     res.status(200).json({ status: "success", data: sales });
@@ -191,14 +370,23 @@ const getSale = async (req: AuthenticatedRequest, res: Response) => {
   }
   try {
     const { id } = req.params as { id: string };
+    const branchScope = getBranchScope(req);
+    if (!branchScope) return res.status(403).json({ status: "failed", message: "Branch access denied" });
     const sale = await prisma.sale.findUnique({
       where: { id, organizationId: req.user.organizationId },
-      include: { items: true },
+      include: {
+        items: true,
+        branch: { select: { name: true } },
+        payments: true,
+      },
     });
     if (!sale) {
       return res
         .status(404)
         .json({ status: "failed", message: "Sale not found" });
+    }
+    if (branchScope.branchId && sale.branchId !== branchScope.branchId) {
+      return res.status(404).json({ status: "failed", message: "Sale not found" });
     }
 
     res.status(200).json({ status: "success", data: sale });
@@ -230,6 +418,8 @@ const generateReceipt = async (req: AuthenticatedRequest, res: Response) => {
         organization: {
           select: { organizationName: true, location: true, contact: true },
         },
+        branch: { select: { name: true } },
+        payments: true,
         user: {
           select: { name: true },
         },
@@ -287,6 +477,10 @@ const generateReceipt = async (req: AuthenticatedRequest, res: Response) => {
         width: 160,
       })
       .text(`Cashier: ${sale.user?.name || "Staff"}`, 400, 98, {
+        align: "right",
+        width: 160,
+      })
+      .text(`Branch: ${sale.branch.name}`, 400, 111, {
         align: "right",
         width: 160,
       });
@@ -397,6 +591,19 @@ const generateReceipt = async (req: AuthenticatedRequest, res: Response) => {
       doc.text(sale.paymentMethod, 460, pmY, { width: 100, align: "right" });
       doc.moveDown(0.8);
     }
+    if (sale.payments.length) {
+      for (const payment of sale.payments) {
+        const paymentY = doc.y;
+        const label = payment.method === "MOBILE_MONEY" || payment.method === "MOMO"
+          ? "Mobile Money"
+          : payment.method;
+        doc.fillColor(secondaryTextColor).font("Helvetica").fontSize(9);
+        doc.text(label, 350, paymentY, { width: 110, align: "left" });
+        doc.fillColor(primaryTextColor).font("Helvetica-Bold").fontSize(9);
+        doc.text(`GHS ${payment.amount.toFixed(2)}`, 460, paymentY, { width: 100, align: "right" });
+        doc.moveDown(0.8);
+      }
+    }
 
     // Amount Paid
     if (sale.amountPaid) {
@@ -411,7 +618,7 @@ const generateReceipt = async (req: AuthenticatedRequest, res: Response) => {
       doc.moveDown(0.8);
 
       // Change
-      const change = sale.amountPaid - sale.totalAmount;
+      const change = sale.changeGiven ?? sale.change ?? 0;
       const chY = doc.y;
       doc.fillColor(secondaryTextColor).font("Helvetica").fontSize(9);
       doc.text("Change", 350, chY, { width: 110, align: "left" });

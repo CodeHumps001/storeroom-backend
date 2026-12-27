@@ -1,11 +1,15 @@
 import { Response, Request, NextFunction } from "express";
 import jwt from "jsonwebtoken";
+import { Role } from "@prisma/client";
+import prisma from "../lib/prisma";
 
 export interface AuthenticatedRequest extends Request {
   user?: {
     userId: string;
     organizationId: string;
-    role: "OWNER" | "CASHIER";
+    role: Role;
+    branchId?: string | null;
+    allBranchesAccess: boolean;
   };
 }
 
@@ -14,6 +18,13 @@ export const authMIddleware = async (
   res: Response,
   next: NextFunction,
 ) => {
+  let decoded: {
+    userId: string;
+    organizationId: string;
+    role: Role;
+    branchId?: string | null;
+    allBranchesAccess?: boolean;
+  };
   try {
     //1: read token from header
     const authHeader = req.headers.authorization;
@@ -24,22 +35,30 @@ export const authMIddleware = async (
     }
     const token = authHeader.split(" ")[1];
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET as string) as {
-      userId: string;
-      organizationId: string;
-      role: "OWNER" | "CASHIER";
-    };
-
-    req.user = {
-      userId: decoded.userId,
-      organizationId: decoded.organizationId,
-      role: decoded.role,
-    };
-
-    next();
+    decoded = jwt.verify(token, process.env.JWT_SECRET as string) as typeof decoded;
   } catch (err) {
     return res
       .status(401)
       .json({ status: "failed", message: "Invalid or expired token" });
   }
+
+  const organization = await prisma.organization.findUnique({
+    where: { id: decoded.organizationId },
+    select: { isSuspended: true },
+  });
+  if (!organization) {
+    return res.status(401).json({ status: "failed", message: "Store not found" });
+  }
+  if (organization.isSuspended && decoded.role !== "SUPER_ADMIN") {
+    return res.status(403).json({ status: "failed", message: "This store is suspended. Contact Storeroom support." });
+  }
+
+  req.user = {
+    userId: decoded.userId,
+    organizationId: decoded.organizationId,
+    role: decoded.role,
+    branchId: decoded.branchId ?? null,
+    allBranchesAccess: decoded.allBranchesAccess ?? decoded.role === "OWNER",
+  };
+  return next();
 };

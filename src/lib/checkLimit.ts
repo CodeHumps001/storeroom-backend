@@ -1,43 +1,50 @@
 import prisma from "./prisma";
 import { Response } from "express";
+import { getOrganizationEntitlements } from "./subscription";
 
 export async function checkProductLimit(organizationId: string, res: Response) {
-  // Get organization with plan info
-  const org = await prisma.organization.findUnique({
-    where: { id: organizationId },
-    select: { plan: true, trialEnd: true },
-  });
-
-  if (!org) {
-    return res
-      .status(404)
-      .json({ status: "failed", message: "Organization not found" });
-  }
-
-  // Check if trial is still active
-  const now = new Date();
-  const trialEnd = org.trialEnd as Date | null;
-  const isTrialActive = trialEnd ? trialEnd > now : false;
-
-  // FREE plan with no active trial = limited
-  const isFreeRestricted = org.plan === "FREE" && !isTrialActive;
-
-  if (isFreeRestricted) {
-    // Count current products
-    const productCount = await prisma.product.count({
-      where: { organizationId },
+  const entitlements = await getOrganizationEntitlements(organizationId);
+  if (entitlements.suspended) {
+    return res.status(403).json({
+      status: "failed",
+      message: "This store is suspended. Contact Storeroom support.",
     });
-
-    if (productCount >= 50) {
-      return res.status(403).json({
-        status: "failed",
-        message:
-          "Free plan limited to 50 products. Upgrade to PRO for unlimited products.",
-        currentCount: productCount,
-        limit: 50,
-      });
-    }
   }
+  if (entitlements.productLimit === null) {
+    return null;
+  }
+  const productCount = await prisma.product.count({ where: { organizationId } });
+  if (productCount >= entitlements.productLimit) {
+    return res.status(403).json({
+      status: "failed",
+      message: `Free plan limited to ${entitlements.productLimit} products. Upgrade to PRO for unlimited products.`,
+      currentCount: productCount,
+      limit: entitlements.productLimit,
+    });
+  }
+  return null;
+}
 
-  return null; // No error, proceed
+export async function checkBranchLimit(organizationId: string) {
+  const entitlements = await getOrganizationEntitlements(organizationId);
+  if (entitlements.suspended) return "This store is suspended. Contact Storeroom support.";
+  if (entitlements.branchLimit === null) return null;
+  const count = await prisma.branch.count({ where: { organizationId, isActive: true } });
+  return count >= entitlements.branchLimit
+    ? `Your current plan allows ${entitlements.branchLimit} branch${entitlements.branchLimit === 1 ? "" : "es"}. Upgrade to PRO to add more.`
+    : null;
+}
+
+export async function checkStaffLimit(organizationId: string) {
+  const entitlements = await getOrganizationEntitlements(organizationId);
+  if (entitlements.suspended) return "This store is suspended. Contact Storeroom support.";
+  const count = await prisma.user.count({
+    where: {
+      organizationId,
+      ...(entitlements.pro ? { role: { not: "OWNER" } } : {}),
+    },
+  });
+  return count >= entitlements.staffLimit
+    ? `Your current plan allows ${entitlements.staffLimit} staff account${entitlements.staffLimit === 1 ? "" : "s"}. Upgrade to PRO to add more.`
+    : null;
 }

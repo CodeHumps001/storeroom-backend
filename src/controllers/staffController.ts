@@ -2,6 +2,7 @@ import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { Response } from "express";
 import bcrypt from "bcrypt";
+import { checkStaffLimit } from "../lib/checkLimit";
 
 const inviteStaff = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) {
@@ -9,7 +10,26 @@ const inviteStaff = async (req: AuthenticatedRequest, res: Response) => {
   }
 
   try {
+    const limitError = await checkStaffLimit(req.user.organizationId);
+    if (limitError) return res.status(403).json({ status: "failed", message: limitError });
     const { name, email } = req.body;
+    const role = req.body.role === "BRANCH_MANAGER" ? "BRANCH_MANAGER" : "CASHIER";
+    const allBranchesAccess = role === "BRANCH_MANAGER" && req.body.allBranchesAccess === true;
+    const mainBranch = !req.body.branchId && !allBranchesAccess
+      ? await prisma.branch.findFirst({
+          where: { organizationId: req.user.organizationId, isMainBranch: true },
+          select: { id: true },
+        })
+      : null;
+    const branchId =
+      typeof req.body.branchId === "string" ? req.body.branchId : mainBranch?.id ?? null;
+    if (branchId) {
+      const branch = await prisma.branch.findFirst({
+        where: { id: branchId, organizationId: req.user.organizationId, isActive: true },
+        select: { id: true },
+      });
+      if (!branch) return res.status(400).json({ status: "failed", message: "Invalid branch" });
+    }
     const userExist = await prisma.user.findUnique({ where: { email } });
     if (userExist) {
       return res
@@ -24,9 +44,11 @@ const inviteStaff = async (req: AuthenticatedRequest, res: Response) => {
       data: {
         name,
         email,
-        role: "CASHIER",
+        role,
         password: hashTempPass,
         organizationId: req.user.organizationId,
+        branchId,
+        allBranchesAccess,
       },
       include: {
         organization: {
@@ -114,6 +136,8 @@ const getStaff = async (req: AuthenticatedRequest, res: Response) => {
         name: true,
         email: true,
         role: true,
+        branchId: true,
+        branch: { select: { name: true } },
         createdAt: true,
       },
     });

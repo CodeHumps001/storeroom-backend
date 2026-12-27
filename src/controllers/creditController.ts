@@ -1,6 +1,7 @@
 import { Response } from "express";
 import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
+import { getBranchScope } from "../lib/branchScope";
 
 // Create credit
 const createCredit = async (req: AuthenticatedRequest, res: Response) => {
@@ -8,6 +9,8 @@ const createCredit = async (req: AuthenticatedRequest, res: Response) => {
     return res.status(401).json({ status: "failed", message: "Unauthorized" });
   }
   try {
+    const branchScope = getBranchScope(req);
+    if (!branchScope) return res.status(403).json({ status: "failed", message: "Branch access denied" });
     const { customerName, customerPhone, amount, note } = req.body;
 
     if (!customerName || !amount) {
@@ -17,6 +20,11 @@ const createCredit = async (req: AuthenticatedRequest, res: Response) => {
       });
     }
 
+    const branchId = branchScope.branchId ?? (await prisma.branch.findFirst({
+      where: { organizationId: req.user.organizationId, isMainBranch: true, isActive: true },
+      select: { id: true },
+    }))?.id;
+    if (!branchId) return res.status(400).json({ status: "failed", message: "An active branch is required" });
     const credit = await prisma.credit.create({
       data: {
         customerName,
@@ -24,6 +32,7 @@ const createCredit = async (req: AuthenticatedRequest, res: Response) => {
         amount: parseFloat(amount),
         note,
         organizationId: req.user.organizationId,
+        branchId,
       },
     });
 
@@ -43,8 +52,13 @@ const getCredits = async (req: AuthenticatedRequest, res: Response) => {
     return res.status(401).json({ status: "failed", message: "Unauthorized" });
   }
   try {
+    const branchScope = getBranchScope(req);
+    if (!branchScope) return res.status(403).json({ status: "failed", message: "Branch access denied" });
     const credits = await prisma.credit.findMany({
-      where: { organizationId: req.user.organizationId },
+      where: {
+        organizationId: req.user.organizationId,
+        ...(branchScope.branchId ? { branchId: branchScope.branchId } : {}),
+      },
       orderBy: { createdAt: "desc" },
     });
 
@@ -72,6 +86,8 @@ const recordPayment = async (req: AuthenticatedRequest, res: Response) => {
     return res.status(401).json({ status: "failed", message: "Unauthorized" });
   }
   try {
+    const branchScope = getBranchScope(req);
+    if (!branchScope) return res.status(403).json({ status: "failed", message: "Branch access denied" });
     const { id } = req.params as { id: string };
     const { amountPaid } = req.body;
 
@@ -83,6 +99,9 @@ const recordPayment = async (req: AuthenticatedRequest, res: Response) => {
       return res
         .status(404)
         .json({ status: "failed", message: "Credit record not found" });
+    }
+    if (branchScope.branchId && credit.branchId !== branchScope.branchId) {
+      return res.status(404).json({ status: "failed", message: "Credit record not found" });
     }
 
     const newAmountPaid = credit.amountPaid + parseFloat(amountPaid);
@@ -112,6 +131,8 @@ const deleteCredit = async (req: AuthenticatedRequest, res: Response) => {
     return res.status(401).json({ status: "failed", message: "Unauthorized" });
   }
   try {
+    const branchScope = getBranchScope(req);
+    if (!branchScope) return res.status(403).json({ status: "failed", message: "Branch access denied" });
     const { id } = req.params as { id: string };
 
     const credit = await prisma.credit.findUnique({
@@ -122,6 +143,9 @@ const deleteCredit = async (req: AuthenticatedRequest, res: Response) => {
       return res
         .status(404)
         .json({ status: "failed", message: "Credit record not found" });
+    }
+    if (branchScope.branchId && credit.branchId !== branchScope.branchId) {
+      return res.status(404).json({ status: "failed", message: "Credit record not found" });
     }
 
     await prisma.credit.delete({ where: { id } });
