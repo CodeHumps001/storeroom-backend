@@ -8,17 +8,42 @@ const getOverview = async (_req: AuthenticatedRequest, res: Response) => {
     const now = new Date();
     const [totalStores, totalBranches, activeSubscriptions, trialStores, expiredSubscriptions, sales, recentSignups, config] =
       await Promise.all([
-        prisma.organization.count(),
-        prisma.branch.count(),
+        prisma.organization.count({ where: { id: { not: "platform" } } }),
+        prisma.branch.count({ where: { organization: { id: { not: "platform" } } } }),
         prisma.organization.count({
-          where: { plan: "PRO", subscriptionStatus: "ACTIVE", OR: [{ subscriptionExpiry: null }, { subscriptionExpiry: { gt: now } }] },
+          where: {
+            id: { not: "platform" },
+            plan: "PRO",
+            subscriptionStatus: "ACTIVE",
+            OR: [
+              { currentPeriodEnd: { gt: now } },
+              { currentPeriodEnd: null, subscriptionExpiry: { gt: now } },
+            ],
+          },
         }),
-        prisma.organization.count({ where: { trialEnd: { gt: now } } }),
+        prisma.organization.count({ where: { id: { not: "platform" }, trialEnd: { gt: now } } }),
         prisma.organization.count({
-          where: { OR: [{ subscriptionStatus: "EXPIRED" }, { plan: "PRO", subscriptionExpiry: { lte: now } }] },
+          where: {
+            id: { not: "platform" },
+            OR: [
+              { subscriptionStatus: "EXPIRED" },
+              {
+                plan: "PRO",
+                OR: [
+                  { currentPeriodEnd: { lte: now } },
+                  { currentPeriodEnd: null, subscriptionExpiry: { lte: now } },
+                  { currentPeriodEnd: null, subscriptionExpiry: null },
+                ],
+              },
+            ],
+          },
         }),
-        prisma.sale.aggregate({ _sum: { totalAmount: true } }),
+        prisma.sale.aggregate({
+          where: { organization: { id: { not: "platform" } } },
+          _sum: { totalAmount: true },
+        }),
         prisma.organization.findMany({
+          where: { id: { not: "platform" } },
           orderBy: { createdAt: "desc" },
           take: 8,
           select: { id: true, organizationName: true, createdAt: true, plan: true },
@@ -48,15 +73,18 @@ const getStores = async (req: AuthenticatedRequest, res: Response) => {
     const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
     const [stores, salesByOrganization] = await Promise.all([
       prisma.organization.findMany({
-      where: search
-        ? {
-            OR: [
-              { organizationName: { contains: search, mode: "insensitive" } },
-              { contact: { contains: search, mode: "insensitive" } },
-              { users: { some: { email: { contains: search, mode: "insensitive" }, role: "OWNER" } } },
-            ],
-          }
-        : undefined,
+      where: {
+        id: { not: "platform" },
+        ...(search
+          ? {
+              OR: [
+                { organizationName: { contains: search, mode: "insensitive" as const } },
+                { contact: { contains: search, mode: "insensitive" as const } },
+                { users: { some: { email: { contains: search, mode: "insensitive" as const }, role: "OWNER" as const } } },
+              ],
+            }
+          : {}),
+      },
       orderBy: { createdAt: "desc" },
       take: 100,
       include: {
@@ -67,6 +95,7 @@ const getStores = async (req: AuthenticatedRequest, res: Response) => {
       }),
       prisma.sale.groupBy({
         by: ["organizationId"],
+        where: { organization: { id: { not: "platform" } } },
         _sum: { totalAmount: true },
       }),
     ]);
@@ -102,7 +131,7 @@ const updateStore = async (req: AuthenticatedRequest, res: Response) => {
       where: { id },
       select: { id: true, trialEnd: true, subscriptionExpiry: true },
     });
-    if (!current) return res.status(404).json({ status: "failed", message: "Store not found" });
+    if (!current || current.id === "platform") return res.status(404).json({ status: "failed", message: "Store not found" });
     const data: {
       plan?: "FREE" | "PRO";
       subscriptionStatus?: "ACTIVE" | "INACTIVE" | "EXPIRED";
