@@ -12,6 +12,7 @@ type Row = {
   costPrice: number;
   sellingPrice: number;
   quantity: number;
+  barcode: string | null;
 };
 type RowIssue = { index: number; name: string | null; reason: string };
 
@@ -37,11 +38,11 @@ async function remainingSlots(orgId: string) {
 
 /**
  * POST /products/bulk-import
- * body: { products: [{ name, category, costPrice, sellingPrice, quantity }], createMissingCategories?: boolean }
+ * body: { products: [{ name, category, costPrice, sellingPrice, quantity, barcode }], createMissingCategories?: boolean }
  *
  * Invalid rows and duplicates (same name already in the shop, or twice in the file)
- * are skipped and reported. Everything else is created in ONE transaction, each with
- * an auto-generated barcode.
+ * are skipped and reported. Everything else is created in ONE transaction, using
+ * the supplied barcode or an auto-generated internal barcode.
  */
 const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -62,10 +63,13 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
     }
 
     const [existingProducts, existingCategories] = await Promise.all([
-      prisma.product.findMany({ where: { organizationId: orgId }, select: { name: true } }),
+      prisma.product.findMany({ where: { organizationId: orgId }, select: { name: true, barcode: true } }),
       prisma.category.findMany({ where: { organizationId: orgId }, select: { id: true, name: true } }),
     ]);
     const existingNames = new Set(existingProducts.map((p) => p.name.trim().toLowerCase()));
+    const existingBarcodes = new Set(
+      existingProducts.map((p) => p.barcode?.trim()).filter((barcode): barcode is string => !!barcode),
+    );
     const categoryIdByName = new Map(
       existingCategories.map((c) => [c.name.trim().toLowerCase(), c.id]),
     );
@@ -74,6 +78,7 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
     const skipped: RowIssue[] = [];
     const failed: RowIssue[] = [];
     const seen = new Set<string>();
+    const seenBarcodes = new Set<string>();
 
     products.forEach((raw: any, index: number) => {
       const name = typeof raw?.name === "string" ? raw.name.trim() : "";
@@ -95,6 +100,23 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
       if (!Number.isFinite(costPrice) || costPrice < 0) return bad("Invalid cost price");
       if (!Number.isFinite(sellingPrice) || sellingPrice < 0) return bad("Invalid selling price");
       if (!Number.isInteger(quantity) || quantity < 0) return bad("Quantity must be a whole number, 0 or more");
+      const barcode =
+        typeof raw.barcode === "string"
+          ? raw.barcode.trim().replace(/[\r\n]/g, "")
+          : "";
+      if (barcode && barcode.length > 200) return bad("Barcode is too long (max 200 characters)");
+
+      if (barcode) {
+        if (seenBarcodes.has(barcode)) {
+          skipped.push({ index, name, reason: "Duplicate barcode in this file" });
+          return;
+        }
+        if (existingBarcodes.has(barcode)) {
+          skipped.push({ index, name, reason: "A product with this barcode already exists" });
+          return;
+        }
+        seenBarcodes.add(barcode);
+      }
 
       const key = name.toLowerCase();
       if (existingNames.has(key)) {
@@ -110,7 +132,7 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
       }
 
       seen.add(key);
-      valid.push({ name, category, costPrice, sellingPrice, quantity });
+      valid.push({ name, category, costPrice, sellingPrice, quantity, barcode: barcode || null });
     });
 
     if (valid.length === 0) {
@@ -136,7 +158,9 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
       if (!categoryIdByName.has(key) && !newCategories.has(key)) newCategories.set(key, r.category);
     });
 
-    const barcodes = await generateBarcodes(valid.length);
+    const missingBarcodeCount = valid.filter((row) => !row.barcode).length;
+    const generatedBarcodes = await generateBarcodes(missingBarcodeCount);
+    let generatedIndex = 0;
 
     const created = await prisma.$transaction(
       async (tx) => {
@@ -151,7 +175,7 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
             costPrice: r.costPrice,
             sellingPrice: r.sellingPrice,
             quantity: r.quantity,
-            barcode: barcodes[i],
+            barcode: r.barcode || generatedBarcodes[generatedIndex++],
             organizationId: orgId,
           })),
         });
@@ -166,6 +190,12 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
       data: { created, categoriesCreated: newCategories.size, skipped, failed },
     });
   } catch (err: any) {
+    if (err?.code === "P2002") {
+      return res.status(409).json({
+        status: "failed",
+        message: "One of the barcodes belongs to another product",
+      });
+    }
     return res.status(500).json({ status: "failed", message: err.message });
   }
 };

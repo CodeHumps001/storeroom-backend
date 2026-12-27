@@ -125,7 +125,7 @@ model Product {
   costPrice     Float
   sellingPrice     Float
   quantity  Int      @default(0)
-  barcode String? @unique
+  barcode String? @unique @db.VarChar(200)
   imageUrl String?
   createdAt DateTime @default(now())
 

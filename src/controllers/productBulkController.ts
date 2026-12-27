@@ -10,6 +10,7 @@ type ProductChanges = {
   costPrice?: number;
   sellingPrice?: number;
   quantity?: number;
+  barcode?: string | null;
 };
 
 type RowError = { index: number; id: string | null; error: string };
@@ -100,6 +101,18 @@ const bulkUpdateProducts = async (req: AuthenticatedRequest, res: Response) => {
           return fail("Quantity must be a whole number, 0 or more");
         data.quantity = u.quantity;
       }
+      if (u.barcode !== undefined) {
+        if (u.barcode === null || u.barcode === "") {
+          data.barcode = null;
+        } else if (typeof u.barcode !== "string") {
+          return fail("Barcode must be a string");
+        } else {
+          const barcode = u.barcode.trim().replace(/[\r\n]/g, "");
+          if (!barcode) data.barcode = null;
+          else if (barcode.length > 200) return fail("Barcode is too long (max 200 characters)");
+          else data.barcode = barcode;
+        }
+      }
 
       if (Object.keys(data).length === 0) return fail("Nothing to update");
 
@@ -130,6 +143,12 @@ const bulkUpdateProducts = async (req: AuthenticatedRequest, res: Response) => {
       data: { updated: valid.length, failed },
     });
   } catch (err: any) {
+    if (err?.code === "P2002") {
+      return res.status(409).json({
+        status: "failed",
+        message: "One of the barcodes belongs to another product",
+      });
+    }
     return res.status(500).json({ status: "failed", message: err.message });
   }
 };

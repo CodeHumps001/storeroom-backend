@@ -18,7 +18,8 @@ router.post(
 router.get("/", authMIddleware, productController.getProducts);
 
 router.patch("/bulk", authMIddleware, restrictTo("OWNER"), bulkController.bulkUpdateProducts);
-   router.post("/bulk-import", authMIddleware, restrictTo("OWNER"), importController.bulkImportProducts);
+router.post("/bulk-import", authMIddleware, restrictTo("OWNER"), importController.bulkImportProducts);
+router.get("/barcode/:barcode", authMIddleware, productController.getProductByBarcode);
 router.get("/:id", authMIddleware, productController.getProduct);
 router.patch(
   "/:id",
@@ -32,11 +33,6 @@ router.delete(
   authMIddleware,
   restrictTo("OWNER"),
   productController.deleteProduct,
-);
-router.get(
-  "/barcode/:barcode",
-  authMIddleware,
-  productController.getProductByBarcode,
 );
 
 export default router;
