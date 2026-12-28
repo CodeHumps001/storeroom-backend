@@ -89,7 +89,7 @@ const getStores = async (req: AuthenticatedRequest, res: Response) => {
       take: 100,
       include: {
         branches: { select: { id: true, name: true, isActive: true } },
-        users: { where: { role: "OWNER" }, select: { name: true, email: true }, take: 1 },
+        users: { where: { role: "OWNER" }, select: { name: true, email: true, avatarUrl: true }, take: 1 },
         _count: { select: { products: true } },
         },
       }),

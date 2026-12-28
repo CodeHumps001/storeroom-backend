@@ -24,6 +24,14 @@ const brandingStorage = new CloudinaryStorage({
   } as any,
 });
 
+const avatarStorage = new CloudinaryStorage({
+  cloudinary,
+  params: {
+    folder: "storeroom/user-avatars",
+    allowed_formats: ["jpg", "jpeg", "png", "webp"],
+  } as any,
+});
+
 export const upload = multer({ storage });
 export const brandingUpload = multer({
   storage: brandingStorage,
@@ -31,6 +39,16 @@ export const brandingUpload = multer({
   fileFilter: (_req, file, callback) => {
     if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
       return callback(new Error("Upload a JPEG, PNG, or WebP image."));
+    }
+    callback(null, true);
+  },
+});
+export const avatarUpload = multer({
+  storage: avatarStorage,
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, callback) => {
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
+      return callback(new Error("Upload a JPEG, PNG, or WebP profile image."));
     }
     callback(null, true);
   },

@@ -245,6 +245,7 @@ model User {
   name             String
   email            String    @unique
   password         String
+  avatarUrl        String?
   role             Role      @default(CASHIER)
   resetToken       String?
   resetTokenExpiry DateTime?

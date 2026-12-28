@@ -42,6 +42,7 @@ A multi-tenant SaaS POS and inventory management system built for Ghanaian SMEs.
 - Category management
 - Barcode support for fast product lookup
 - Stock tracking with low stock alerts
+- Optional staff profile images for faster team identification in admin views
 
 ### POS & Sales
 
@@ -137,9 +138,13 @@ current data through the existing branch-scoped API.
 
 ### Staff
 
-| Method | Endpoint      | Access |
-| ------ | ------------- | ------ |
-| POST   | /api/v1/staff | Owner  |
+| Method | Endpoint                   | Access |
+| ------ | -------------------------- | ------ |
+| POST   | /api/v1/staff              | Owner  |
+| GET    | /api/v1/staff              | Protected |
+| PUT    | /api/v1/staff/:id/avatar   | Owner  |
+
+Profile images accept JPEG, PNG, or WebP up to 5 MB and are stored in Cloudinary.
 
 ### Payments
 

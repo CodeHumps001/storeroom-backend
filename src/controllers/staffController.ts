@@ -135,6 +135,7 @@ const getStaff = async (req: AuthenticatedRequest, res: Response) => {
         id: true,
         name: true,
         email: true,
+        avatarUrl: true,
         role: true,
         branchId: true,
         branch: { select: { name: true } },
@@ -144,6 +145,34 @@ const getStaff = async (req: AuthenticatedRequest, res: Response) => {
     res.status(200).json({ status: "success", data: staff });
   } catch (err: any) {
     res.status(500).json({ status: "failed", message: err.message });
+  }
+};
+
+const updateStaffAvatar = async (req: AuthenticatedRequest, res: Response) => {
+  if (!req.user) {
+    return res.status(401).json({ status: "failed", message: "Unauthorized" });
+  }
+  const file = (req as AuthenticatedRequest & { file?: Express.Multer.File }).file;
+  if (!file?.path) {
+    return res.status(400).json({ status: "failed", message: "Select a profile image to upload" });
+  }
+  try {
+    const { id } = req.params as { id: string };
+    const target = await prisma.user.findFirst({
+      where: { id, organizationId: req.user.organizationId },
+      select: { id: true },
+    });
+    if (!target) return res.status(404).json({ status: "failed", message: "Staff member not found" });
+
+    const user = await prisma.user.update({
+      where: { id: target.id },
+      data: { avatarUrl: file.path },
+      select: { id: true, avatarUrl: true },
+    });
+    return res.status(200).json({ status: "success", data: user });
+  } catch (err) {
+    console.error("Updating staff profile image failed:", err);
+    return res.status(500).json({ status: "failed", message: "Could not save the profile image" });
   }
 };
 
@@ -174,4 +203,4 @@ const deleteStaff = async (req: AuthenticatedRequest, res: Response) => {
   }
 };
 
-export default { inviteStaff, getStaff, deleteStaff };
+export default { inviteStaff, getStaff, updateStaffAvatar, deleteStaff };
