@@ -8,6 +8,8 @@ import smsService from "../lib/sms";
 import { getOrganizationEntitlements } from "../lib/subscription";
 import { getBranchScope } from "../lib/branchScope";
 import { DiscountError, priceCart, redeemCoupon, redeemVoucher } from "../lib/discounts";
+import { emitOrganizationUpdate } from "../lib/realtime";
+import { dispatchPushNotifications } from "../lib/webPush";
 
 const createSale = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) {
@@ -184,6 +186,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
         : "CREDIT_PENDING";
 
     // Step 2: Create Sale + SaleItems + decrement stock in one transaction
+    const notificationIds: string[] = [];
     const sale = await prisma.$transaction(async (tx) => {
       if (paystackReference) {
         await tx.paymentWebhookEvent.create({ data: { id: `pos:${paystackReference}` } });
@@ -245,7 +248,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
       if (pricing.couponId) await redeemCoupon(tx, pricing.couponId);
       if (pricing.voucherId) await redeemVoucher(tx, pricing.voucherId, newSale.id);
 
-      await tx.notification.create({
+      const saleCreatedNotification = await tx.notification.create({
         data: {
           organizationId,
           branchId: branch.id,
@@ -255,6 +258,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
           link: "/reports",
         },
       });
+      notificationIds.push(saleCreatedNotification.id);
 
       for (const snapshot of productSnapshots) {
         const updated = await tx.branchStock.updateMany({
@@ -271,7 +275,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
           select: { quantity: true, lowStockThreshold: true },
         });
         if (currentStock && currentStock.quantity <= currentStock.lowStockThreshold) {
-          await tx.notification.create({
+          const stockNotification = await tx.notification.create({
             data: {
               organizationId,
               branchId: branch.id,
@@ -281,6 +285,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
               link: "/products",
             },
           });
+          notificationIds.push(stockNotification.id);
         }
       }
       if (totalPaid < totalAmount) {
@@ -297,7 +302,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
             note: `POS sale ${newSale.id}`,
           },
         });
-        await tx.notification.create({
+        const creditNotification = await tx.notification.create({
           data: {
             organizationId,
             branchId: branch.id,
@@ -307,8 +312,9 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
             link: "/credits",
           },
         });
+        notificationIds.push(creditNotification.id);
       }
-      await tx.notification.create({
+      const saleRecordedNotification = await tx.notification.create({
         data: {
           organizationId,
           branchId: branch.id,
@@ -318,8 +324,17 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
           link: "/sales",
         },
       });
+      notificationIds.push(saleRecordedNotification.id);
 
       return newSale;
+    });
+
+    emitOrganizationUpdate(organizationId, {
+      branchId: branch.id,
+      entities: ["sales", "inventory", "credits", "dashboard", "reports", "notifications"],
+    });
+    void dispatchPushNotifications(notificationIds).catch((error) => {
+      console.error("Dispatching sale notifications failed:", error);
     });
 
     // Send SMS receipt if customer phone was provided

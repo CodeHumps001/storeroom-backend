@@ -2,6 +2,7 @@ import { Response } from "express";
 import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { getBranchScope } from "../lib/branchScope";
+import { emitOrganizationUpdate } from "../lib/realtime";
 
 // Create credit
 const createCredit = async (req: AuthenticatedRequest, res: Response) => {
@@ -36,6 +37,10 @@ const createCredit = async (req: AuthenticatedRequest, res: Response) => {
       },
     });
 
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId,
+      entities: ["credits", "dashboard", "reports"],
+    });
     res.status(201).json({
       status: "success",
       message: "Credit record created successfully",
@@ -115,6 +120,10 @@ const recordPayment = async (req: AuthenticatedRequest, res: Response) => {
       },
     });
 
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: credit.branchId,
+      entities: ["credits", "dashboard", "reports"],
+    });
     res.status(200).json({
       status: "success",
       message: isPaid ? "Credit fully paid!" : "Payment recorded",
@@ -150,6 +159,10 @@ const deleteCredit = async (req: AuthenticatedRequest, res: Response) => {
 
     await prisma.credit.delete({ where: { id } });
 
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: credit.branchId,
+      entities: ["credits", "dashboard", "reports"],
+    });
     res.status(200).json({
       status: "success",
       message: "Credit record deleted",

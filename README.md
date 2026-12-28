@@ -34,6 +34,7 @@ A multi-tenant SaaS POS and inventory management system built for Ghanaian SMEs.
 - Every query scoped to `organizationId` from JWT — never trusted from client
 - Two roles: **Owner** (full access) and **Cashier** (sales only)
 - Feature gating — PRO features locked behind active subscription
+- Authenticated Socket.IO updates refresh sales, inventory, and KPI views without polling
 
 ### Inventory Management
 
@@ -63,6 +64,12 @@ A multi-tenant SaaS POS and inventory management system built for Ghanaian SMEs.
 - Webhook handling with HMAC SHA-512 signature verification
 - Automatic organization upgrade on successful payment
 - 30-day subscription management
+
+### System Notifications
+
+- Web Push notifications are delivered through the registered service worker, including when the app is closed
+- Users must enable notifications in the app and allow the browser permission prompt
+- The backend requires VAPID credentials; production must use HTTPS and a supported Push API browser
 
 ---
 
@@ -106,6 +113,19 @@ A multi-tenant SaaS POS and inventory management system built for Ghanaian SMEs.
 | GET    | /api/v1/sales/:id         | Protected |
 | GET    | /api/v1/sales/:id/receipt | Protected |
 
+### Notifications
+
+| Method | Endpoint                                      | Access    |
+| ------ | --------------------------------------------- | --------- |
+| GET    | /api/v1/notifications                        | Protected |
+| GET    | /api/v1/notifications/push/vapid-public-key   | Protected |
+| POST   | /api/v1/notifications/push/subscriptions     | Protected |
+| DELETE | /api/v1/notifications/push/subscriptions     | Protected |
+
+Authenticated Socket.IO clients receive `business:update` events after sales,
+inventory, and credit changes. Events contain refresh hints only; clients fetch
+current data through the existing branch-scoped API.
+
 ### Reports
 
 | Method | Endpoint                     | Access      |
@@ -146,7 +166,15 @@ CLOUDINARY_API_KEY=
 CLOUDINARY_API_SECRET=
 FRONTEND_URL=
 NODE_ENV=
+VAPID_PUBLIC_KEY=
+VAPID_PRIVATE_KEY=
+VAPID_SUBJECT=mailto:admin@example.com
 ```
+
+Generate a VAPID key pair with `npx web-push generate-vapid-keys`, then store
+the public key, private key, and a valid `mailto:` or HTTPS subject in the
+backend deployment's secret environment settings. Do not commit the private
+key. Push delivery stays disabled until all three values are configured.
 
 ````
 

@@ -9,22 +9,23 @@ generator client {
 }
 
 model Branch {
-  id                String          @id @default(uuid())
+  id                String                @id @default(uuid())
   organizationId    String
-  organization      Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization      Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   name              String
   location          String
   phone             String?
-  isMainBranch      Boolean         @default(false)
-  isActive          Boolean         @default(true)
-  createdAt         DateTime        @default(now())
+  isMainBranch      Boolean               @default(false)
+  isActive          Boolean               @default(true)
+  createdAt         DateTime              @default(now())
   stocks            BranchStock[]
   sales             Sale[]
   credits           Credit[]
   staff             User[]
-  outgoingTransfers StockTransfer[] @relation("TransferFrom")
-  incomingTransfers StockTransfer[] @relation("TransferTo")
+  outgoingTransfers StockTransfer[]       @relation("TransferFrom")
+  incomingTransfers StockTransfer[]       @relation("TransferTo")
   notifications     Notification[]
+  pushSubscriptions WebPushSubscription[]
 
   @@unique([organizationId, name])
   @@index([organizationId, isActive])
@@ -85,6 +86,23 @@ model Notification {
 
   @@index([organizationId, isRead, createdAt])
   @@index([branchId, createdAt])
+}
+
+model WebPushSubscription {
+  id             String       @id @default(uuid())
+  endpoint       String       @unique @db.Text
+  p256dh         String
+  auth           String
+  organizationId String
+  userId         String
+  branchId       String?
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch         Branch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, branchId])
+  @@index([userId])
 }
 
 model PlatformConfig {
@@ -216,9 +234,10 @@ model Organization {
   coupons    Coupon[]
   vouchers   Voucher[]
 
-  sales         Sale[]
-  branches      Branch[]
-  notifications Notification[]
+  sales             Sale[]
+  branches          Branch[]
+  notifications     Notification[]
+  pushSubscriptions WebPushSubscription[]
 }
 
 model User {
@@ -231,12 +250,13 @@ model User {
   resetTokenExpiry DateTime?
 
   organizationId    String
-  organization      Organization   @relation(fields: [organizationId], references: [id])
+  organization      Organization          @relation(fields: [organizationId], references: [id])
   branchId          String?
-  branch            Branch?        @relation(fields: [branchId], references: [id])
-  allBranchesAccess Boolean        @default(false)
+  branch            Branch?               @relation(fields: [branchId], references: [id])
+  allBranchesAccess Boolean               @default(false)
   sales             Sale[]
   notifications     Notification[]
+  pushSubscriptions WebPushSubscription[]
 
   createdAt DateTime @default(now())
 }

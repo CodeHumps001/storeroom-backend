@@ -6,6 +6,7 @@ import jwt, { SignOptions } from "jsonwebtoken";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { getPlanConfig } from "../lib/subscription";
 import { getOrganizationEntitlements } from "../lib/subscription";
+import { dispatchPushNotifications } from "../lib/webPush";
 
 //register organization + user
 const authRegister = async (req: Request, res: Response) => {
@@ -222,7 +223,7 @@ const getMe = async (req: AuthenticatedRequest, res: Response) => {
         select: { id: true },
       });
       if (!existing) {
-        await prisma.notification.create({
+        const notification = await prisma.notification.create({
           data: {
             organizationId: me.organizationId,
             userId: me.id,
@@ -231,6 +232,9 @@ const getMe = async (req: AuthenticatedRequest, res: Response) => {
             message: `Your Storeroom trial ends in ${daysLeft} day(s). Upgrade to keep Pro features.`,
             link: "/settings",
           },
+        });
+        void dispatchPushNotifications([notification.id]).catch((error) => {
+          console.error("Dispatching trial notification failed:", error);
         });
       }
     } else if (trialEnd && !isTrialActive && trialEnd <= now) {
@@ -244,7 +248,7 @@ const getMe = async (req: AuthenticatedRequest, res: Response) => {
         select: { id: true },
       });
       if (!existing) {
-        await prisma.notification.create({
+        const notification = await prisma.notification.create({
           data: {
             organizationId: me.organizationId,
             userId: me.id,
@@ -253,6 +257,9 @@ const getMe = async (req: AuthenticatedRequest, res: Response) => {
             message: "Your store is now using Free plan limits. Existing inventory and branches are unchanged.",
             link: "/settings",
           },
+        });
+        void dispatchPushNotifications([notification.id]).catch((error) => {
+          console.error("Dispatching trial notification failed:", error);
         });
       }
     }

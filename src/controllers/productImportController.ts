@@ -3,6 +3,7 @@ import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { generateBarcodes } from "../lib/barcodeGenerator";
 import { getOrganizationEntitlements } from "../lib/subscription";
+import { emitOrganizationUpdate } from "../lib/realtime";
 
 const MAX_ROWS = 1000;
 
@@ -197,6 +198,10 @@ const bulkImportProducts = async (req: AuthenticatedRequest, res: Response) => {
       { timeout: 30000 },
     );
 
+    emitOrganizationUpdate(orgId, {
+      branchId: null,
+      entities: ["inventory", "dashboard", "reports"],
+    });
     res.status(201).json({
       status: "success",
       message: `${created} product(s) imported`,

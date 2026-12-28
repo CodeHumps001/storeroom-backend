@@ -3,6 +3,7 @@ import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { checkProductLimit } from "../lib/checkLimit";
 import { generateBarcode } from "../lib/barcodeGenerator";
+import { emitOrganizationUpdate } from "../lib/realtime";
 
 //1: createProduct
 const createProduct = async (req: AuthenticatedRequest, res: Response) => {
@@ -81,6 +82,10 @@ const createProduct = async (req: AuthenticatedRequest, res: Response) => {
       return created;
     });
 
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["inventory", "dashboard", "reports"],
+    });
     res.status(201).json({
       status: "success",
       message: "product created succesffuly",
@@ -279,6 +284,10 @@ const updateProduct = async (req: AuthenticatedRequest, res: Response) => {
       }
       return updated;
     });
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["inventory", "dashboard", "reports"],
+    });
     res.status(200).json({
       status: "success",
       data: updateProduct,
@@ -319,6 +328,10 @@ const deleteProduct = async (req: AuthenticatedRequest, res: Response) => {
 
     const updateProduct = await prisma.product.delete({
       where: { id, organizationId: req.user.organizationId },
+    });
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["inventory", "dashboard", "reports"],
     });
     res.status(200).json({
       status: "success",

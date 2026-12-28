@@ -2,6 +2,7 @@ import { Response } from "express";
 import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { getBranchScope } from "../lib/branchScope";
+import { emitOrganizationUpdate } from "../lib/realtime";
 
 const MAX_ROWS = 1000;
 
@@ -162,6 +163,10 @@ const bulkUpdateProducts = async (req: AuthenticatedRequest, res: Response) => {
       }
     });
 
+    emitOrganizationUpdate(orgId, {
+      branchId: null,
+      entities: ["inventory", "dashboard", "reports"],
+    });
     res.status(200).json({
       status: "success",
       message: `${valid.length} product(s) updated`,

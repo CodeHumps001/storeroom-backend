@@ -2,6 +2,7 @@ import { Response } from "express";
 import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { checkBranchLimit } from "../lib/checkLimit";
+import { emitOrganizationUpdate } from "../lib/realtime";
 
 const getBranches = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) return res.status(401).json({ status: "failed", message: "Unauthorized" });
@@ -175,6 +176,10 @@ const transferStock = async (req: AuthenticatedRequest, res: Response) => {
       return tx.stockTransfer.create({
         data: { productId, fromBranchId, toBranchId, quantity, createdById: req.user!.userId },
       });
+    });
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["inventory", "dashboard", "reports"],
     });
     res.status(201).json({ status: "success", data: transfer });
   } catch (err: any) {
