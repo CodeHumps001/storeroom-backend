@@ -1,3 +1,4 @@
+import axios from "axios";
 import { Response } from "express";
 import prisma from "../lib/prisma";
 import { getBranchScope } from "../lib/branchScope";
@@ -10,6 +11,23 @@ import { AuthenticatedRequest } from "../middleware/authMiddleware";
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000;
 const INSIGHT_WINDOW_DAYS = 30;
+
+const getSafeAiErrorDetails = (error: unknown) => {
+  if (axios.isAxiosError<{ detail?: unknown }>(error)) {
+    const detail = error.response?.data?.detail;
+    return {
+      status: error.response?.status,
+      message: (typeof detail === "string" ? detail : error.message).slice(0, 500),
+    };
+  }
+
+  return {
+    message: (error instanceof Error ? error.message : "Unknown AI service error").slice(
+      0,
+      500,
+    ),
+  };
+};
 
 const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) {
@@ -262,7 +280,10 @@ const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => 
         history,
       );
     } catch (error) {
-      console.error("AI insight service request failed:", error);
+      console.error(
+        "AI insight service request failed:",
+        getSafeAiErrorDetails(error),
+      );
       return res.status(503).json({
         status: "failed",
         message:
