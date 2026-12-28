@@ -52,6 +52,10 @@ const createBranch = async (req: AuthenticatedRequest, res: Response) => {
       }
       return created;
     });
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["branches", "inventory", "dashboard"],
+    });
     res.status(201).json({ status: "success", data: branch });
   } catch (err: any) {
     if (err?.code === "P2002") {
@@ -78,6 +82,10 @@ const updateBranch = async (req: AuthenticatedRequest, res: Response) => {
     if (typeof req.body.phone === "string" || req.body.phone === null) data.phone = req.body.phone?.trim() || null;
     if (typeof req.body.isActive === "boolean") data.isActive = req.body.isActive;
     const updated = await prisma.branch.update({ where: { id }, data });
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["branches", "dashboard"],
+    });
     res.status(200).json({ status: "success", data: updated });
   } catch (err: any) {
     if (err?.code === "P2002") {

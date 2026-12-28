@@ -2,11 +2,13 @@ import { Response } from "express";
 import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { getPlanConfig } from "../lib/subscription";
+import { WithdrawalStatus } from "@prisma/client";
+import { emitOrganizationUpdate, emitPlatformUpdate } from "../lib/realtime";
 
 const getOverview = async (_req: AuthenticatedRequest, res: Response) => {
   try {
     const now = new Date();
-    const [totalStores, totalBranches, activeSubscriptions, trialStores, expiredSubscriptions, sales, recentSignups, config] =
+    const [totalStores, totalBranches, activeSubscriptions, trialStores, expiredSubscriptions, sales, paystackSales, recentSignups, config] =
       await Promise.all([
         prisma.organization.count({ where: { id: { not: "platform" } } }),
         prisma.branch.count({ where: { organization: { id: { not: "platform" } } } }),
@@ -42,6 +44,15 @@ const getOverview = async (_req: AuthenticatedRequest, res: Response) => {
           where: { organization: { id: { not: "platform" } } },
           _sum: { totalAmount: true },
         }),
+        prisma.sale.aggregate({
+          where: {
+            organization: { id: { not: "platform" } },
+            paymentMethod: { in: ["CARD", "MOBILE_MONEY"] },
+            paymentStatus: "PAID",
+            paymentReference: { not: null },
+          },
+          _sum: { totalAmount: true },
+        }),
         prisma.organization.findMany({
           where: { id: { not: "platform" } },
           orderBy: { createdAt: "desc" },
@@ -60,6 +71,7 @@ const getOverview = async (_req: AuthenticatedRequest, res: Response) => {
         expiredSubscriptions,
         monthlyRecurringRevenue: activeSubscriptions * config.proMonthlyPrice,
         grossSales: sales._sum.totalAmount ?? 0,
+        grossPaystackSales: paystackSales._sum.totalAmount ?? 0,
         recentSignups,
       },
     });
@@ -71,7 +83,7 @@ const getOverview = async (_req: AuthenticatedRequest, res: Response) => {
 const getStores = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
-    const [stores, salesByOrganization] = await Promise.all([
+    const [stores, salesByOrganization, paystackSalesByOrganization] = await Promise.all([
       prisma.organization.findMany({
       where: {
         id: { not: "platform" },
@@ -98,6 +110,16 @@ const getStores = async (req: AuthenticatedRequest, res: Response) => {
         where: { organization: { id: { not: "platform" } } },
         _sum: { totalAmount: true },
       }),
+      prisma.sale.groupBy({
+        by: ["organizationId"],
+        where: {
+          organization: { id: { not: "platform" } },
+          paymentMethod: { in: ["CARD", "MOBILE_MONEY"] },
+          paymentStatus: "PAID",
+          paymentReference: { not: null },
+        },
+        _sum: { totalAmount: true },
+      }),
     ]);
     res.status(200).json({
       status: "success",
@@ -117,10 +139,107 @@ const getStores = async (req: AuthenticatedRequest, res: Response) => {
         branches: store.branches,
         productCount: store._count.products,
         totalSales: salesByOrganization.find((row) => row.organizationId === store.id)?._sum.totalAmount ?? 0,
+        paystackSales: paystackSalesByOrganization.find((row) => row.organizationId === store.id)?._sum.totalAmount ?? 0,
+        approvalStatus: store.approvalStatus,
+        approvalSmsSentAt: store.approvalSmsSentAt,
+        approvalSmsError: store.approvalSmsError,
       })),
     });
   } catch (err: any) {
     res.status(500).json({ status: "failed", message: err.message });
+  }
+};
+
+const getApprovals = async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const organizations = await prisma.organization.findMany({
+      where: { id: { not: "platform" }, approvalStatus: { in: ["PENDING", "REJECTED"] } },
+      orderBy: { createdAt: "asc" },
+      include: {
+        users: {
+          where: { role: "OWNER" },
+          select: { id: true, name: true, email: true, avatarUrl: true, createdAt: true },
+          take: 1,
+        },
+        branches: { select: { id: true, name: true, location: true, isMainBranch: true } },
+      },
+    });
+    return res.status(200).json({ status: "success", data: organizations });
+  } catch (error) {
+    console.error("Could not load pending organizations:", error);
+    return res.status(500).json({ status: "failed", message: "Could not load pending organizations" });
+  }
+};
+
+const getWithdrawals = async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const withdrawals = await prisma.withdrawalRequest.findMany({
+      orderBy: { requestedAt: "desc" },
+      take: 200,
+      include: { organization: { select: { id: true, organizationName: true } } },
+    });
+    return res.status(200).json({ status: "success", data: withdrawals });
+  } catch (error) {
+    console.error("Could not load withdrawal requests:", error);
+    return res.status(500).json({ status: "failed", message: "Could not load withdrawal requests" });
+  }
+};
+
+const updateWithdrawal = async (req: AuthenticatedRequest, res: Response) => {
+  const requestedStatus = req.body.status as WithdrawalStatus;
+  const validStatuses: WithdrawalStatus[] = ["PENDING", "APPROVED", "PROCESSING", "PAID", "REJECTED"];
+  if (!validStatuses.includes(requestedStatus)) {
+    return res.status(400).json({ status: "failed", message: "Invalid withdrawal status" });
+  }
+  const adminNote = typeof req.body.adminNote === "string" ? req.body.adminNote.trim() : undefined;
+  const transferReference = typeof req.body.transferReference === "string"
+    ? req.body.transferReference.trim()
+    : undefined;
+  if (adminNote && adminNote.length > 500) {
+    return res.status(400).json({ status: "failed", message: "Admin note must be 500 characters or fewer" });
+  }
+  if (transferReference && transferReference.length > 120) {
+    return res.status(400).json({ status: "failed", message: "Transfer reference must be 120 characters or fewer" });
+  }
+
+  try {
+    const withdrawalId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "WithdrawalRequest" WHERE "id" = ${withdrawalId} FOR UPDATE`;
+      const current = await tx.withdrawalRequest.findUnique({ where: { id: withdrawalId } });
+      if (!current) throw new Error("WITHDRAWAL_NOT_FOUND");
+      const allowedNext: Record<WithdrawalStatus, WithdrawalStatus[]> = {
+        PENDING: ["APPROVED", "REJECTED"],
+        APPROVED: ["PROCESSING", "REJECTED"],
+        PROCESSING: ["PAID"],
+        PAID: [],
+        REJECTED: [],
+      };
+      if (!allowedNext[current.status].includes(requestedStatus)) {
+        throw new Error("INVALID_WITHDRAWAL_TRANSITION");
+      }
+      return tx.withdrawalRequest.update({
+        where: { id: current.id },
+        data: {
+          status: requestedStatus,
+          ...(adminNote !== undefined ? { adminNote: adminNote || null } : {}),
+          ...(transferReference !== undefined ? { transferReference: transferReference || null } : {}),
+          ...(requestedStatus === "PAID" || requestedStatus === "REJECTED" ? { processedAt: new Date() } : {}),
+        },
+      });
+    });
+    emitOrganizationUpdate(updated.organizationId, { branchId: null, entities: ["withdrawals"] });
+    emitPlatformUpdate(["withdrawals", "paystackSales"]);
+    return res.status(200).json({ status: "success", data: updated });
+  } catch (error) {
+    if (error instanceof Error && error.message === "WITHDRAWAL_NOT_FOUND") {
+      return res.status(404).json({ status: "failed", message: "Withdrawal request not found" });
+    }
+    if (error instanceof Error && error.message === "INVALID_WITHDRAWAL_TRANSITION") {
+      return res.status(409).json({ status: "failed", message: "That withdrawal status change is not allowed" });
+    }
+    console.error("Could not update withdrawal request:", error);
+    return res.status(500).json({ status: "failed", message: "Could not update withdrawal request" });
   }
 };
 
@@ -158,6 +277,7 @@ const updateStore = async (req: AuthenticatedRequest, res: Response) => {
       return res.status(400).json({ status: "failed", message: "No valid store action provided" });
     }
     const updated = await prisma.organization.update({ where: { id }, data });
+    emitPlatformUpdate(["stores", "subscriptions", "trials"]);
     res.status(200).json({ status: "success", data: updated });
   } catch (err: any) {
     res.status(500).json({ status: "failed", message: err.message });
@@ -190,10 +310,20 @@ const updateConfig = async (req: AuthenticatedRequest, res: Response) => {
       create: { id: "global", ...data },
       update: data,
     });
+    emitPlatformUpdate(["config", "subscriptions"]);
     res.status(200).json({ status: "success", data: config });
   } catch (err: any) {
     res.status(500).json({ status: "failed", message: err.message });
   }
 };
 
-export default { getOverview, getStores, updateStore, getConfig, updateConfig };
+export default {
+  getOverview,
+  getApprovals,
+  getStores,
+  updateStore,
+  getWithdrawals,
+  updateWithdrawal,
+  getConfig,
+  updateConfig,
+};

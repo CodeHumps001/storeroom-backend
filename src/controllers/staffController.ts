@@ -3,6 +3,7 @@ import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { Response } from "express";
 import bcrypt from "bcrypt";
 import { checkStaffLimit } from "../lib/checkLimit";
+import { emitPlatformUpdate } from "../lib/realtime";
 
 const inviteStaff = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) {
@@ -160,7 +161,7 @@ const updateStaffAvatar = async (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params as { id: string };
     const target = await prisma.user.findFirst({
       where: { id, organizationId: req.user.organizationId },
-      select: { id: true },
+      select: { id: true, role: true },
     });
     if (!target) return res.status(404).json({ status: "failed", message: "Staff member not found" });
 
@@ -169,6 +170,9 @@ const updateStaffAvatar = async (req: AuthenticatedRequest, res: Response) => {
       data: { avatarUrl: file.path },
       select: { id: true, avatarUrl: true },
     });
+    if (target.role === "OWNER") {
+      emitPlatformUpdate(["stores", "owners"]);
+    }
     return res.status(200).json({ status: "success", data: user });
   } catch (err) {
     console.error("Updating staff profile image failed:", err);

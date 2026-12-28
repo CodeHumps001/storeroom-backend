@@ -5,6 +5,7 @@ import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import prisma from "../lib/prisma";
 import { getPlanConfig } from "../lib/subscription";
 import { DiscountError, priceCart } from "../lib/discounts";
+import { emitOrganizationUpdate } from "../lib/realtime";
 
 const initializePayment = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) {
@@ -242,6 +243,10 @@ const handleWebhook = async (req: Request, res: Response) => {
               isSuspended: false,
             },
           });
+        });
+        emitOrganizationUpdate(user.organizationId, {
+          branchId: null,
+          entities: ["subscription", "organization"],
         });
       } catch (err: any) {
         if (err?.code !== "P2002") throw err;

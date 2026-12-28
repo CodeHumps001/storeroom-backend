@@ -151,6 +151,9 @@ enum OrganizationType {
   WHOLESALE
   GROCERY
   SUPERMARKET
+  RESTAURANT
+  CAFE
+  BAKERY
   PHARMACY
   ELECTRONICS
   FASHION
@@ -163,7 +166,12 @@ enum OrganizationType {
   FURNITURE
   WAREHOUSE
   DISTRIBUTION
+  MANUFACTURING
   ECOMMERCE
+  SERVICE
+  HOSPITAL
+  CLINIC
+  AGRICULTURE
   OTHER
 }
 
@@ -180,6 +188,25 @@ enum PaymentStatus {
   PAID
   PARTIAL
   CREDIT_PENDING
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum WithdrawalStatus {
+  PENDING
+  APPROVED
+  PROCESSING
+  PAID
+  REJECTED
+}
+
+enum PayoutMethod {
+  BANK
+  MOBILE_MONEY
 }
 
 enum NotificationType {
@@ -221,6 +248,10 @@ model Organization {
   subscriptionExpiry        DateTime?
   currentPeriodEnd          DateTime?
   isSuspended               Boolean            @default(false)
+  approvalStatus            ApprovalStatus     @default(APPROVED)
+  approvalReviewedById      String?
+  approvalSmsSentAt         DateTime?
+  approvalSmsError          String?
   paystackCustomerId        String?
   trialStart                DateTime?
 
@@ -238,6 +269,7 @@ model Organization {
   branches          Branch[]
   notifications     Notification[]
   pushSubscriptions WebPushSubscription[]
+  withdrawalRequests WithdrawalRequest[]
 }
 
 model User {
@@ -353,6 +385,29 @@ model Credit {
   sale           Sale?        @relation(fields: [saleId], references: [id], onDelete: SetNull)
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
+}
+
+model WithdrawalRequest {
+  id              String           @id @default(uuid())
+  organizationId  String
+  requestedById   String
+  requestedByName String
+  amountPesewas   Int
+  status          WithdrawalStatus @default(PENDING)
+  payoutMethod    PayoutMethod
+  recipientName   String
+  accountNumber   String
+  bankName        String?
+  mobileNetwork   String?
+  transferReference String?
+  adminNote       String?
+  requestedAt     DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  processedAt     DateTime?
+  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status, requestedAt])
+  @@index([status, requestedAt])
 }
 
 model Coupon {

@@ -1,6 +1,8 @@
 import { Response } from "express";
 import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
+import { emitOrganizationUpdate } from "../lib/realtime";
+import { normalizeGhanaPhone } from "../lib/phone";
 
 const updateOrganization = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) {
@@ -8,9 +10,20 @@ const updateOrganization = async (req: AuthenticatedRequest, res: Response) => {
   }
   try {
     const { organizationName, location, contact } = req.body;
+    const normalizedContact = contact === undefined ? undefined : normalizeGhanaPhone(contact);
+    if (contact !== undefined && !normalizedContact) {
+      return res.status(400).json({
+        status: "failed",
+        message: "Enter a valid Ghanaian phone number, such as 0241234567 or +233241234567",
+      });
+    }
     const updated = await prisma.organization.update({
       where: { id: req.user.organizationId },
-      data: { organizationName, location, contact },
+      data: { organizationName, location, contact: normalizedContact ?? undefined },
+    });
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["organization"],
     });
     res.status(200).json({ status: "success", data: updated });
   } catch (err) {
@@ -35,6 +48,10 @@ const updateLogo = async (req: AuthenticatedRequest, res: Response) => {
       data: { logoUrl: file.path },
       select: { logoUrl: true },
     });
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["organization"],
+    });
     return res.status(200).json({ status: "success", data: organization });
   } catch (err) {
     return res.status(500).json({
@@ -53,6 +70,10 @@ const removeLogo = async (req: AuthenticatedRequest, res: Response) => {
       where: { id: req.user.organizationId },
       data: { logoUrl: null },
       select: { logoUrl: true },
+    });
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["organization"],
     });
     return res.status(200).json({ status: "success", data: organization });
   } catch (err) {
@@ -78,6 +99,10 @@ const replaceShopImages = async (req: AuthenticatedRequest, res: Response) => {
       data: { shopImageUrls: imageUrls },
       select: { shopImageUrls: true },
     });
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["organization"],
+    });
     return res.status(200).json({ status: "success", data: organization });
   } catch (err) {
     return res.status(500).json({
@@ -96,6 +121,10 @@ const removeShopImages = async (req: AuthenticatedRequest, res: Response) => {
       where: { id: req.user.organizationId },
       data: { shopImageUrls: [] },
       select: { shopImageUrls: true },
+    });
+    emitOrganizationUpdate(req.user.organizationId, {
+      branchId: null,
+      entities: ["organization"],
     });
     return res.status(200).json({ status: "success", data: organization });
   } catch (err) {

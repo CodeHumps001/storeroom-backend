@@ -25,6 +25,7 @@ class SMSService {
             Authorization: `Basic ${this.apiToken}`, // Changed to Basic
             "Content-Type": "application/json",
           },
+          timeout: 15000,
         },
       );
 

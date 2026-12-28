@@ -24,6 +24,7 @@ import branchRouter from "./routes/branchRoutes";
 import notificationRouter from "./routes/notificationRoutes";
 import superAdminRouter from "./routes/superAdminRoutes";
 import insightsRouter from "./routes/insightsRoutes";
+import withdrawalRouter from "./routes/withdrawalRoutes";
 
 const app = express();
 app.set("trust proxy", 1); // Add this line
@@ -72,6 +73,7 @@ app.use("/api/v1/coupons", couponRouter);
 app.use("/api/v1/vouchers", voucherRouter);
 app.use("/api/v1/public", publicRouter);
 app.use("/api/v1/insights", insightsRouter);
+app.use("/api/v1/withdrawals", withdrawalRouter);
 
 
 

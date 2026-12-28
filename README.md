@@ -124,8 +124,13 @@ A multi-tenant SaaS POS and inventory management system built for Ghanaian SMEs.
 | DELETE | /api/v1/notifications/push/subscriptions     | Protected |
 
 Authenticated Socket.IO clients receive `business:update` events after sales,
-inventory, and credit changes. Events contain refresh hints only; clients fetch
-current data through the existing branch-scoped API.
+inventory, credit, product, and branch changes. Clients fetch current data
+through the existing branch-scoped API. Verified Super Admin sockets also join
+a separate platform room and receive payload-free `platform:update` refresh
+hints when organization signup, subscription, plan configuration, branch,
+product, sale, or stock data changes. The server schedules a refresh at upcoming
+trial/subscription expiry times so time-based platform KPIs update without a
+new database write.
 
 ### Reports
 

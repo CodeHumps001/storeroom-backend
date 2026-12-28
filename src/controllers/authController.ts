@@ -7,6 +7,10 @@ import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { getPlanConfig } from "../lib/subscription";
 import { getOrganizationEntitlements } from "../lib/subscription";
 import { dispatchPushNotifications } from "../lib/webPush";
+import { emitOrganizationUpdate, emitPlatformUpdate } from "../lib/realtime";
+import { normalizeGhanaPhone } from "../lib/phone";
+import smsService from "../lib/sms";
+import { OrganizationType } from "@prisma/client";
 
 //register organization + user
 const authRegister = async (req: Request, res: Response) => {
@@ -22,6 +26,17 @@ const authRegister = async (req: Request, res: Response) => {
       password,
     } = req.body;
 
+    const normalizedContact = normalizeGhanaPhone(contact);
+    if (!normalizedContact) {
+      return res.status(400).json({
+        status: "failed",
+        message: "Enter a valid Ghanaian number, such as 0241234567 or +233241234567",
+      });
+    }
+    if (!Object.values(OrganizationType).includes(organizationType)) {
+      return res.status(400).json({ status: "failed", message: "Choose a valid organization type" });
+    }
+
     // 2. Check if user email already exists
     const user = await prisma.user.findUnique({ where: { email } });
     if (user) {
@@ -34,31 +49,29 @@ const authRegister = async (req: Request, res: Response) => {
     const hashPassword = await bcrypt.hash(password, 10);
 
     // 4. Create Organization + User together in one DB transaction
-    const config = await getPlanConfig();
     const organizationProfile = await prisma.organization.create({
       data: {
         organizationName,
         organizationType,
         location,
-        contact,
+        contact: normalizedContact,
         plan: "FREE",
         subscriptionStatus: "ACTIVE",
-        trialStart: new Date(),
-          trialEnd: new Date(Date.now() + config.trialLengthDays * 24 * 60 * 60 * 1000),
-          branches: {
-            create: {
-              name: "Main Branch",
-              location,
-              isMainBranch: true,
-            },
+        approvalStatus: "PENDING",
+        branches: {
+          create: {
+            name: "Main Branch",
+            location,
+            isMainBranch: true,
           },
+        },
         users: {
           create: {
             name,
             email,
             password: hashPassword,
             role: "OWNER",
-              allBranchesAccess: true,
+            allBranchesAccess: true,
           },
         },
       },
@@ -68,27 +81,12 @@ const authRegister = async (req: Request, res: Response) => {
         },
       },
     });
+    emitPlatformUpdate(["stores", "branches", "subscriptions", "trials"]);
 
-    // 5. Generate JWT containing userId, organizationId, role
-    const options: SignOptions = { expiresIn: "7d" };
-    const token = jwt.sign(
-      {
-        userId: organizationProfile.users[0].id,
-        organizationId: organizationProfile.id,
-        role: "OWNER",
-        allBranchesAccess: true,
-      } as object,
-      process.env.JWT_SECRET as string,
-      options,
-    );
-
-    // 6. Send response with organization + user + token
     res.status(201).json({
       status: "success",
-      message:
-        "Organization created successfull, go ahead and manage your store",
+      message: "Your account is awaiting Storeroom admin approval. We will text you when it is approved.",
       data: organizationProfile,
-      token,
     });
   } catch (err: any) {
     return res
@@ -118,6 +116,18 @@ const authLogin = async (req: Request, res: Response) => {
         .status(401)
         .json({ status: "failed", message: "invalid email or password" });
     }
+    const organization = await prisma.organization.findUnique({
+      where: { id: user.organizationId },
+      select: { approvalStatus: true },
+    });
+    if (!organization || organization.approvalStatus !== "APPROVED") {
+      return res.status(403).json({
+        status: "failed",
+        message: organization?.approvalStatus === "REJECTED"
+          ? "This organization was not approved. Contact Storeroom support for assistance."
+          : "Your organization is awaiting admin approval. We will send an SMS when access is approved.",
+      });
+    }
     // 4. Generate JWT with userId, organizationId, role
     const options: SignOptions = { expiresIn: "7d" };
     const token = jwt.sign(
@@ -138,6 +148,111 @@ const authLogin = async (req: Request, res: Response) => {
     return res
       .status(500)
       .json({ status: "Something went wrong", message: err.message });
+  }
+};
+
+const sendApprovalSms = async (organizationId: string) => {
+  const organization = await prisma.organization.findUnique({
+    where: { id: organizationId },
+    select: { organizationName: true, contact: true, approvalStatus: true },
+  });
+  if (!organization) throw new Error("ORGANIZATION_NOT_FOUND");
+  if (organization.approvalStatus !== "APPROVED") throw new Error("ORGANIZATION_NOT_APPROVED");
+
+  try {
+    await smsService.sendSMS(
+      organization.contact,
+      `Storeroom: ${organization.organizationName} is approved. You can now sign in and start managing your store.`,
+    );
+  } catch (error) {
+    console.error("Could not send organization approval SMS:", error);
+    await prisma.organization.update({
+      where: { id: organizationId },
+      data: { approvalSmsError: "SMS delivery failed. Check SMS provider configuration and retry." },
+    });
+    return false;
+  }
+  await prisma.organization.update({
+    where: { id: organizationId },
+    data: { approvalSmsSentAt: new Date(), approvalSmsError: null },
+  });
+  return true;
+};
+
+const approveOrganization = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params as { id: string };
+    const approved = req.body.approved;
+    if (typeof approved !== "boolean") {
+      return res.status(400).json({ status: "failed", message: "Provide approved as true or false" });
+    }
+    const current = await prisma.organization.findUnique({
+      where: { id },
+      select: { id: true, approvalStatus: true },
+    });
+    if (!current || current.id === "platform") {
+      return res.status(404).json({ status: "failed", message: "Organization not found" });
+    }
+    const canReview = current.approvalStatus === "PENDING" ||
+      (approved && current.approvalStatus === "REJECTED");
+    if (!canReview) {
+      return res.status(409).json({ status: "failed", message: "This organization has already been reviewed" });
+    }
+
+    const now = new Date();
+    const config = approved ? await getPlanConfig() : null;
+    const updated = await prisma.organization.updateMany({
+      where: { id, approvalStatus: current.approvalStatus },
+      data: approved
+        ? {
+            approvalStatus: "APPROVED",
+            approvalReviewedById: req.user?.userId,
+            trialStart: now,
+            trialEnd: new Date(now.getTime() + config!.trialLengthDays * 86400000),
+          }
+        : {
+            approvalStatus: "REJECTED",
+            approvalReviewedById: req.user?.userId,
+          },
+    });
+    if (updated.count !== 1) {
+      return res.status(409).json({ status: "failed", message: "This organization has already been reviewed" });
+    }
+
+    const smsSent = approved ? await sendApprovalSms(id) : false;
+    emitPlatformUpdate(["stores", "approvals", "subscriptions", "trials"]);
+    return res.status(200).json({
+      status: "success",
+      data: { approvalStatus: approved ? "APPROVED" : "REJECTED", smsSent },
+      message: approved
+        ? smsSent
+          ? "Organization approved and SMS sent."
+          : "Organization approved, but the SMS could not be sent. Retry delivery from the approvals list."
+        : "Organization rejected.",
+    });
+  } catch (err: any) {
+    return res.status(500).json({ status: "failed", message: err.message });
+  }
+};
+
+const retryApprovalSms = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params as { id: string };
+    const smsSent = await sendApprovalSms(id);
+    emitPlatformUpdate(["approvals"]);
+    return res.status(smsSent ? 200 : 502).json({
+      status: smsSent ? "success" : "failed",
+      message: smsSent ? "Approval SMS sent." : "SMS delivery failed. Check SMS provider configuration and retry.",
+    });
+  } catch (err: any) {
+    if (err instanceof Error && err.message === "ORGANIZATION_NOT_FOUND") {
+      return res.status(404).json({ status: "failed", message: "Organization not found" });
+    }
+    if (err instanceof Error && err.message === "ORGANIZATION_NOT_APPROVED") {
+      return res.status(409).json({ status: "failed", message: "Only approved organizations can receive an approval SMS" });
+    }
+    console.error("Could not retry organization approval SMS:", err);
+    return res.status(500).json({ status: "failed", message: "Could not retry approval SMS" });
   }
 };
 
@@ -193,6 +308,10 @@ const getMe = async (req: AuthenticatedRequest, res: Response) => {
       await prisma.organization.update({
         where: { id: me.organizationId },
         data: { plan: "FREE", subscriptionStatus: "EXPIRED" },
+      });
+      emitOrganizationUpdate(me.organizationId, {
+        branchId: null,
+        entities: ["subscription", "organization"],
       });
       me.organization.plan = "FREE";
       me.organization.subscriptionStatus = "EXPIRED";
@@ -447,6 +566,8 @@ const resetPassword = async (req: AuthenticatedRequest, res: Response) => {
 export default {
   authLogin,
   authRegister,
+  approveOrganization,
+  retryApprovalSms,
   getMe,
   forgotPassword,
   resetPassword,
