@@ -4,6 +4,7 @@ import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { getPlanConfig } from "../lib/subscription";
 import { WithdrawalStatus } from "@prisma/client";
 import { emitOrganizationUpdate, emitPlatformUpdate } from "../lib/realtime";
+import { dispatchPushNotifications } from "../lib/webPush";
 
 const getOverview = async (_req: AuthenticatedRequest, res: Response) => {
   try {
@@ -218,7 +219,7 @@ const updateWithdrawal = async (req: AuthenticatedRequest, res: Response) => {
       if (!allowedNext[current.status].includes(requestedStatus)) {
         throw new Error("INVALID_WITHDRAWAL_TRANSITION");
       }
-      return tx.withdrawalRequest.update({
+      const withdrawal = await tx.withdrawalRequest.update({
         where: { id: current.id },
         data: {
           status: requestedStatus,
@@ -227,10 +228,28 @@ const updateWithdrawal = async (req: AuthenticatedRequest, res: Response) => {
           ...(requestedStatus === "PAID" || requestedStatus === "REJECTED" ? { processedAt: new Date() } : {}),
         },
       });
+      const owner = await tx.user.findUnique({
+        where: { id: current.requestedById },
+        select: { id: true },
+      });
+      const notification = await tx.notification.create({
+        data: {
+          organizationId: current.organizationId,
+          userId: owner?.id ?? null,
+          type: "WITHDRAWAL",
+          title: `Payout ${requestedStatus.toLowerCase()}`,
+          message: `Your withdrawal request for GHS ${(current.amountPesewas / 100).toFixed(2)} is now ${requestedStatus.toLowerCase()}.${adminNote ? ` Admin note: ${adminNote}` : ""}`,
+          link: "/payouts",
+        },
+        select: { id: true },
+      });
+      return { withdrawal, notificationId: notification.id };
     });
-    emitOrganizationUpdate(updated.organizationId, { branchId: null, entities: ["withdrawals"] });
-    emitPlatformUpdate(["withdrawals", "paystackSales"]);
-    return res.status(200).json({ status: "success", data: updated });
+    emitOrganizationUpdate(updated.withdrawal.organizationId, { branchId: null, entities: ["withdrawals", "notifications"] });
+    void dispatchPushNotifications([updated.notificationId]).catch((error) => {
+      console.error("Dispatching payout status notification failed:", error);
+    });
+    return res.status(200).json({ status: "success", data: updated.withdrawal });
   } catch (error) {
     if (error instanceof Error && error.message === "WITHDRAWAL_NOT_FOUND") {
       return res.status(404).json({ status: "failed", message: "Withdrawal request not found" });

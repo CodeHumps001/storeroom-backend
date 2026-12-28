@@ -3,7 +3,8 @@ import { PayoutMethod, Prisma, PrismaClient, WithdrawalStatus } from "@prisma/cl
 import prisma from "../lib/prisma";
 import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { normalizeGhanaPhone } from "../lib/phone";
-import { emitOrganizationUpdate, emitPlatformUpdate } from "../lib/realtime";
+import { emitOrganizationUpdate } from "../lib/realtime";
+import { dispatchPushNotifications } from "../lib/webPush";
 
 type DatabaseClient = PrismaClient | Prisma.TransactionClient;
 
@@ -115,7 +116,20 @@ const createWithdrawal = async (req: AuthenticatedRequest, res: Response) => {
         select: { name: true },
       });
       if (!user) throw new Error("REQUESTING_USER_NOT_FOUND");
-      return tx.withdrawalRequest.create({
+      const [organization, admins] = await Promise.all([
+        tx.organization.findUnique({
+          where: { id: req.user!.organizationId },
+          select: { organizationName: true },
+        }),
+        tx.user.findMany({
+          where: { role: "SUPER_ADMIN" },
+          select: { id: true, organizationId: true },
+        }),
+      ]);
+      if (!organization) throw new Error("REQUESTING_ORGANIZATION_NOT_FOUND");
+      if (!admins.length) throw new Error("NO_SUPER_ADMINS_AVAILABLE");
+
+      const withdrawal = await tx.withdrawalRequest.create({
         data: {
           organizationId: req.user!.organizationId,
           requestedById: req.user!.userId,
@@ -128,16 +142,33 @@ const createWithdrawal = async (req: AuthenticatedRequest, res: Response) => {
           mobileNetwork,
         },
       });
+      const notifications = await Promise.all(admins.map((admin) => tx.notification.create({
+        data: {
+          organizationId: admin.organizationId,
+          userId: admin.id,
+          type: "WITHDRAWAL",
+          title: "New payout request",
+          message: `${organization.organizationName} requested a payout of GHS ${(amountPesewas / 100).toFixed(2)}.`,
+          link: "/super-admin",
+        },
+        select: { id: true },
+      })));
+      return { withdrawal, notificationIds: notifications.map(({ id }) => id) };
     });
-    emitOrganizationUpdate(req.user.organizationId, { branchId: null, entities: ["withdrawals"] });
-    emitPlatformUpdate(["withdrawals", "paystackSales"]);
-    return res.status(201).json({ status: "success", data: created, message: "Withdrawal request submitted for admin review." });
+    emitOrganizationUpdate(req.user.organizationId, { branchId: null, entities: ["withdrawals", "notifications"] });
+    void dispatchPushNotifications(created.notificationIds).catch((error) => {
+      console.error("Dispatching payout request notifications failed:", error);
+    });
+    return res.status(201).json({ status: "success", data: created.withdrawal, message: "Withdrawal request submitted for admin review." });
   } catch (error) {
     if (error instanceof Error && error.message === "INSUFFICIENT_AVAILABLE_BALANCE") {
       return res.status(409).json({ status: "failed", message: "The request exceeds your available Paystack sales balance" });
     }
     if (error instanceof Error && error.message === "REQUESTING_USER_NOT_FOUND") {
       return res.status(401).json({ status: "failed", message: "Requesting user was not found" });
+    }
+    if (error instanceof Error && error.message === "NO_SUPER_ADMINS_AVAILABLE") {
+      return res.status(503).json({ status: "failed", message: "Payout requests are temporarily unavailable because no platform administrator can be notified" });
     }
     console.error("Could not create withdrawal request:", error);
     return res.status(500).json({ status: "failed", message: "Could not submit withdrawal request" });

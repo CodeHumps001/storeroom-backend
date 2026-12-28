@@ -36,12 +36,15 @@ const subscribeToPush = async (req: AuthenticatedRequest, res: Response) => {
   }
 
   try {
-    const branchId = req.user.allBranchesAccess
+    const hasAllBranchScope = req.user.allBranchesAccess || req.user.role === "SUPER_ADMIN";
+    const branchId = req.user.role === "SUPER_ADMIN"
+      ? null
+      : hasAllBranchScope
       ? typeof req.body.branchId === "string" && req.body.branchId !== "all"
         ? req.body.branchId
         : null
       : req.user.branchId ?? null;
-    if (!req.user.allBranchesAccess && !branchId) {
+    if (!hasAllBranchScope && !branchId) {
       return res.status(403).json({ status: "failed", message: "Branch access denied" });
     }
     if (branchId) {
@@ -111,7 +114,9 @@ const unsubscribeFromPush = async (req: AuthenticatedRequest, res: Response) => 
 const getNotifications = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) return res.status(401).json({ status: "failed", message: "Unauthorized" });
   try {
-    const branchScope = getBranchScope(req);
+    const branchScope = req.user.role === "SUPER_ADMIN"
+      ? { branchId: null, allBranches: true }
+      : getBranchScope(req);
     if (!branchScope) return res.status(403).json({ status: "failed", message: "Branch access denied" });
     const where = {
       organizationId: req.user.organizationId,
@@ -145,7 +150,9 @@ const markRead = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) return res.status(401).json({ status: "failed", message: "Unauthorized" });
   try {
     const id = typeof req.params.id === "string" ? req.params.id : null;
-    const branchScope = getBranchScope(req);
+    const branchScope = req.user.role === "SUPER_ADMIN"
+      ? { branchId: null, allBranches: true }
+      : getBranchScope(req);
     if (!branchScope) return res.status(403).json({ status: "failed", message: "Branch access denied" });
     await prisma.notification.updateMany({
       where: {
