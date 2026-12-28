@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { getPlanConfig } from "../lib/subscription";
 
 const getPlans = async (_req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
   try {
     const config = await getPlanConfig();
     res.status(200).json({
