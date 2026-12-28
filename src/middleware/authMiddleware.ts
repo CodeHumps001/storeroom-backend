@@ -42,10 +42,18 @@ export const authMIddleware = async (
       .json({ status: "failed", message: "Invalid or expired token" });
   }
 
-  const organization = await prisma.organization.findUnique({
-    where: { id: decoded.organizationId },
-    select: { isSuspended: true },
-  });
+  let organization: { isSuspended: boolean } | null;
+  try {
+    organization = await prisma.organization.findUnique({
+      where: { id: decoded.organizationId },
+      select: { isSuspended: true },
+    });
+  } catch (err) {
+    console.error("Authentication organization lookup failed:", err);
+    return res
+      .status(500)
+      .json({ status: "failed", message: "Authentication service unavailable" });
+  }
   if (!organization) {
     return res.status(401).json({ status: "failed", message: "Store not found" });
   }

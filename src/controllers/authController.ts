@@ -279,6 +279,7 @@ const getMe = async (req: AuthenticatedRequest, res: Response) => {
       },
     });
   } catch (err) {
+    console.error("GET /auth/me failed:", err);
     return res
       .status(500)
       .json({ status: "failed", message: "Something went wrong" });
