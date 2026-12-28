@@ -136,6 +136,20 @@ current data through the existing branch-scoped API.
 | GET    | /api/v1/reports/stock-value  | Owner + PRO |
 | GET    | /api/v1/reports/low-stock    | Owner + PRO |
 
+### AI Insights
+
+| Method | Endpoint             | Access                 |
+| ------ | -------------------- | ---------------------- |
+| POST   | /api/v1/insights/ask | Owner + Branch Manager |
+
+The authenticated backend derives the organization from the JWT, validates the
+active branch scope, calculates sales comparisons, best sellers, stock alerts,
+and outstanding credit, then sends only those metrics and the question to the
+private Python AI service. Configure `AI_SERVICE_URL` (for local development,
+`http://127.0.0.1:8000`) and `AI_SERVICE_API_KEY` in this backend's environment.
+Use the same private token for `AI_SERVICE_API_KEY` in `storeroom-ai/.env`.
+Never expose the internal token or database credentials to the browser or model.
+
 ### Staff
 
 | Method | Endpoint                   | Access |
@@ -174,6 +188,8 @@ NODE_ENV=
 VAPID_PUBLIC_KEY=
 VAPID_PRIVATE_KEY=
 VAPID_SUBJECT=mailto:admin@example.com
+AI_SERVICE_URL=http://127.0.0.1:8000
+AI_SERVICE_API_KEY=
 ```
 
 Generate a VAPID key pair with `npx web-push generate-vapid-keys`, then store
