@@ -195,6 +195,8 @@ model Organization {
   organizationType          OrganizationType
   location                  String
   contact                   String
+  logoUrl                   String?
+  shopImageUrls             String[]           @default([])
   maxCashierDiscountPercent Float              @default(10)
   plan                      Plan               @default(FREE)
   subscriptionStatus        SubscriptionStatus @default(INACTIVE)

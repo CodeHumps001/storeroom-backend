@@ -16,5 +16,23 @@ const storage = new CloudinaryStorage({
   } as any,
 });
 
+const brandingStorage = new CloudinaryStorage({
+  cloudinary,
+  params: {
+    folder: "storeroom/organization-branding",
+    allowed_formats: ["jpg", "jpeg", "png", "webp"],
+  } as any,
+});
+
 export const upload = multer({ storage });
+export const brandingUpload = multer({
+  storage: brandingStorage,
+  limits: { fileSize: 5 * 1024 * 1024, files: 5 },
+  fileFilter: (_req, file, callback) => {
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
+      return callback(new Error("Upload a JPEG, PNG, or WebP image."));
+    }
+    callback(null, true);
+  },
+});
 export default cloudinary;

@@ -152,6 +152,8 @@ const getMe = async (req: AuthenticatedRequest, res: Response) => {
             organizationType: true,
             location: true,
             contact: true,
+            logoUrl: true,
+            shopImageUrls: true,
             plan: true,
             subscriptionStatus: true,
             subscriptionExpiry: true,

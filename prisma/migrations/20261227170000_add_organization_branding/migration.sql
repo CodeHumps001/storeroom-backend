@@ -1,0 +1,3 @@
+ALTER TABLE "Organization"
+ADD COLUMN "logoUrl" TEXT,
+ADD COLUMN "shopImageUrls" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];

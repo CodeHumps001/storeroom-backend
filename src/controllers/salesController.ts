@@ -1,4 +1,5 @@
 import { Response } from "express";
+import axios from "axios";
 import prisma from "../lib/prisma";
 
 import PDFDocument from "pdfkit";
@@ -6,6 +7,7 @@ import { AuthenticatedRequest } from "../middleware/authMiddleware";
 import smsService from "../lib/sms";
 import { getOrganizationEntitlements } from "../lib/subscription";
 import { getBranchScope } from "../lib/branchScope";
+import { DiscountError, priceCart, redeemCoupon, redeemVoucher } from "../lib/discounts";
 
 const createSale = async (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) {
@@ -27,6 +29,9 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
       payments,
       customerPhone,
       customerName,
+      couponCode,
+      manualDiscount,
+      paystackReference: rawPaystackReference,
     } = req.body;
     const rawBranchId = req.body.branchId || req.header("x-branch-id") || req.user.branchId;
     const requestedBranchId = rawBranchId === "all" ? null : rawBranchId;
@@ -57,43 +62,37 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
       return res.status(400).json({ status: "failed", message: "Select a valid payment method" });
     }
 
-    // Step 1: Validate stock for every item
-    let totalAmount = 0;
+    const pricing = await priceCart(prisma, req.user, items, {
+      couponCode,
+      manual: manualDiscount,
+    });
+    const totalAmount = pricing.total;
+    const subtotal = pricing.subtotal;
     const productSnapshots: {
       productId: string;
       productName: string;
       quantity: number;
       priceAtSale: number;
+      discountAmount: number;
     }[] = [];
 
-    for (const item of items) {
-      const product = await prisma.product.findUnique({
-        where: { id: item.productId, organizationId },
-      });
-
-      if (!product) {
-        return res.status(404).json({
-          status: "failed",
-          message: `Product ${item.productId} not found`,
-        });
-      }
-
+    // Validate stock for every item at the selected branch.
+    for (const line of pricing.lines) {
       const stock = await prisma.branchStock.findUnique({
-        where: { productId_branchId: { productId: product.id, branchId: branch.id } },
+        where: { productId_branchId: { productId: line.productId, branchId: branch.id } },
       });
-      if (!Number.isInteger(item.quantity) || item.quantity <= 0 || !stock || stock.quantity < item.quantity) {
+      if (!stock || stock.quantity < line.quantity) {
         return res.status(400).json({
           status: "failed",
-          message: `Not enough stock for ${product.name} at ${branch.name}. Available: ${stock?.quantity ?? 0}`,
+          message: `Not enough stock for ${line.name} at ${branch.name}. Available: ${stock?.quantity ?? 0}`,
         });
       }
-
-      totalAmount += product.sellingPrice * item.quantity;
       productSnapshots.push({
-        productId: product.id,
-        productName: product.name,
-        quantity: item.quantity,
-        priceAtSale: product.sellingPrice,
+        productId: line.productId,
+        productName: line.name,
+        quantity: line.quantity,
+        priceAtSale: line.unitPrice,
+        discountAmount: line.discountAmount,
       });
     }
 
@@ -103,7 +102,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
     const normalizedPaymentMethod = paymentMethod === "SPLIT"
       ? "SPLIT"
       : paymentMethod;
-    const totalPaid = normalizedPaymentMethod === "CREDIT"
+    let totalPaid = normalizedPaymentMethod === "CREDIT"
       ? 0
       : normalizedPaymentMethod === "SPLIT"
         ? paymentLines.reduce((sum: number, payment: any) => sum + Number(payment.amount), 0)
@@ -120,8 +119,51 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
     ) {
       return res.status(400).json({ status: "failed", message: "Split payments must use cash, mobile money or card" });
     }
+    if (
+      normalizedPaymentMethod === "SPLIT" &&
+      paymentLines.some((payment: any) => payment.method !== "CASH")
+    ) {
+      return res.status(400).json({
+        status: "failed",
+        message: "Split Card or Mobile Money payments are not supported. Select that payment method directly to use Paystack.",
+      });
+    }
     if (normalizedPaymentMethod === "SPLIT" && totalPaid > totalAmount) {
       return res.status(400).json({ status: "failed", message: "Split payments cannot exceed the sale total" });
+    }
+    let paystackReference: string | null = null;
+    if (normalizedPaymentMethod === "CARD" || normalizedPaymentMethod === "MOBILE_MONEY") {
+      paystackReference = typeof rawPaystackReference === "string" ? rawPaystackReference.trim() : "";
+      if (!paystackReference) {
+        return res.status(400).json({ status: "failed", message: "Paystack confirmation is required for Card and Mobile Money sales" });
+      }
+      if (!process.env.PAYSTACK_SECRET_KEY) {
+        return res.status(503).json({ status: "failed", message: "Paystack is not configured" });
+      }
+      const verified = await axios.get(
+        `https://api.paystack.co/transaction/verify/${encodeURIComponent(paystackReference)}`,
+        { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` } },
+      );
+      const transaction = verified.data?.data;
+      const metadata = transaction?.metadata;
+      if (
+        transaction?.status !== "success" ||
+        transaction?.currency !== "GHS" ||
+        Number(transaction?.amount) !== Math.round(totalAmount * 100) ||
+        metadata?.purpose !== "POS_SALE" ||
+        metadata?.organizationId !== organizationId ||
+        metadata?.userId !== userId ||
+        metadata?.branchId !== branch.id ||
+        metadata?.paymentMethod !== normalizedPaymentMethod
+      ) {
+        return res.status(402).json({ status: "failed", message: "Paystack could not confirm the full sale payment" });
+      }
+      if (await prisma.paymentWebhookEvent.findUnique({ where: { id: `pos:${paystackReference}` } })) {
+        return res.status(409).json({ status: "failed", message: "This Paystack payment has already been used" });
+      }
+      totalPaid = totalAmount;
+    } else if (rawPaystackReference) {
+      return res.status(400).json({ status: "failed", message: "Paystack reference is only valid for Card or Mobile Money sales" });
     }
     if (totalPaid < totalAmount && (!customerName || !String(customerName).trim())) {
       return res.status(400).json({
@@ -143,16 +185,26 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
 
     // Step 2: Create Sale + SaleItems + decrement stock in one transaction
     const sale = await prisma.$transaction(async (tx) => {
+      if (paystackReference) {
+        await tx.paymentWebhookEvent.create({ data: { id: `pos:${paystackReference}` } });
+      }
       const change = Math.max(0, totalPaid - totalAmount);
       const newSale = await tx.sale.create({
         data: {
           totalAmount,
+          subtotal,
+          discountAmount: pricing.discountAmount,
+          discountSource: pricing.discountSource,
+          discountNote: pricing.discountNote,
+          couponCode: pricing.couponCode,
+          couponId: pricing.couponId,
+          voucherId: pricing.voucherId,
           amountPaid: totalPaid,
           change,
           changeGiven: change,
           paymentMethod,
           paymentStatus,
-          paymentReference: paymentReference ? String(paymentReference).trim() : null,
+          paymentReference: paystackReference || (paymentReference ? String(paymentReference).trim() : null),
           organizationId,
           branchId: branch.id,
           userId,
@@ -176,6 +228,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
               productId: snapshot.productId,
               quantity: snapshot.quantity,
               priceAtSale: snapshot.priceAtSale,
+              discountAmount: snapshot.discountAmount,
             })),
           },
         },
@@ -188,6 +241,9 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
           },
         },
       });
+
+      if (pricing.couponId) await redeemCoupon(tx, pricing.couponId);
+      if (pricing.voucherId) await redeemVoucher(tx, pricing.voucherId, newSale.id);
 
       await tx.notification.create({
         data: {
@@ -304,7 +360,7 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
           ...itemLines,
           "------------------------------",
           `Total: GHS ${totalAmount.toFixed(2)}`,
-          `Paid: GHS ${amountPaid.toFixed(2)} (${paymentMethod})`,
+          `Paid: GHS ${totalPaid.toFixed(2)} (${paymentMethod})`,
           `Change: GHS ${change.toFixed(2)}`,
           "------------------------------",
           `Thank you for shopping with ${organization?.organizationName || "us"}!`,
@@ -336,6 +392,15 @@ const createSale = async (req: AuthenticatedRequest, res: Response) => {
       data: sale,
     });
   } catch (err: any) {
+    if (err instanceof DiscountError) {
+      return res.status(err.status).json({ status: "failed", message: err.message });
+    }
+    if (err?.code === "P2002" && typeof req.body?.paystackReference === "string") {
+      return res.status(409).json({ status: "failed", message: "This Paystack payment has already been used" });
+    }
+    if (axios.isAxiosError(err)) {
+      return res.status(502).json({ status: "failed", message: "Could not verify the Paystack payment" });
+    }
     if (err?.message?.startsWith("Not enough stock for")) {
       return res.status(409).json({ status: "failed", message: err.message });
     }
