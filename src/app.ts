@@ -27,7 +27,7 @@ import insightsRouter from "./routes/insightsRoutes";
 import withdrawalRouter from "./routes/withdrawalRoutes";
 
 const app = express();
-app.set("trust proxy", 1); // Add this line
+app.set("trust proxy", 1);
 app.use(helmet());
 
 app.use(
@@ -74,7 +74,5 @@ app.use("/api/v1/vouchers", voucherRouter);
 app.use("/api/v1/public", publicRouter);
 app.use("/api/v1/insights", insightsRouter);
 app.use("/api/v1/withdrawals", withdrawalRouter);
-
-
 
 export default app;

@@ -4,6 +4,7 @@ import prisma from "../lib/prisma";
 import { getBranchScope } from "../lib/branchScope";
 import {
   askAiService,
+  streamAiService,
   type BusinessInsightResponse,
   type ConversationTurn,
 } from "../lib/aiService";
@@ -17,19 +18,25 @@ const getSafeAiErrorDetails = (error: unknown) => {
     const detail = error.response?.data?.detail;
     return {
       status: error.response?.status,
-      message: (typeof detail === "string" ? detail : error.message).slice(0, 500),
+      message: (typeof detail === "string" ? detail : error.message).slice(
+        0,
+        500,
+      ),
     };
   }
 
   return {
-    message: (error instanceof Error ? error.message : "Unknown AI service error").slice(
-      0,
-      500,
-    ),
+    message: (error instanceof Error
+      ? error.message
+      : "Unknown AI service error"
+    ).slice(0, 500),
   };
 };
 
-const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => {
+const askBusinessQuestion = async (
+  req: AuthenticatedRequest,
+  res: Response,
+) => {
   if (!req.user) {
     return res.status(401).json({ status: "failed", message: "Unauthorized" });
   }
@@ -130,9 +137,9 @@ const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => 
     ] = await Promise.all([
       prisma.sale.aggregate({
         where: {
-            organizationId: req.user.organizationId,
-            branchId: { in: branchIds },
-            createdAt: { gte: currentPeriodStart, lt: periodEnd },
+          organizationId: req.user.organizationId,
+          branchId: { in: branchIds },
+          createdAt: { gte: currentPeriodStart, lt: periodEnd },
         },
         _sum: { totalAmount: true },
         _count: { _all: true },
@@ -140,8 +147,8 @@ const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => 
       prisma.sale.aggregate({
         where: {
           organizationId: req.user.organizationId,
-            branchId: { in: branchIds },
-            createdAt: { gte: previousPeriodStart, lt: currentPeriodStart },
+          branchId: { in: branchIds },
+          createdAt: { gte: previousPeriodStart, lt: currentPeriodStart },
         },
         _sum: { totalAmount: true },
         _count: { _all: true },
@@ -149,12 +156,12 @@ const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => 
       prisma.saleItem.groupBy({
         by: ["productId"],
         where: {
-            sales: {
-              organizationId: req.user.organizationId,
-              branchId: { in: branchIds },
-              createdAt: { gte: currentPeriodStart, lt: periodEnd },
-            },
-            product: { organizationId: req.user.organizationId },
+          sales: {
+            organizationId: req.user.organizationId,
+            branchId: { in: branchIds },
+            createdAt: { gte: currentPeriodStart, lt: periodEnd },
+          },
+          product: { organizationId: req.user.organizationId },
         },
         _sum: { quantity: true },
         orderBy: { _sum: { quantity: "desc" } },
@@ -162,12 +169,12 @@ const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => 
       }),
       prisma.credit.aggregate({
         where: {
-            organizationId: req.user.organizationId,
-            isPaid: false,
-            OR: [
-              { branchId: { in: branchIds } },
-              ...(branchScope.allBranches ? [{ branchId: null }] : []),
-            ],
+          organizationId: req.user.organizationId,
+          isPaid: false,
+          OR: [
+            { branchId: { in: branchIds } },
+            ...(branchScope.allBranches ? [{ branchId: null }] : []),
+          ],
         },
         _sum: { amount: true, amountPaid: true },
         _count: { _all: true },
@@ -185,7 +192,6 @@ const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => 
         },
       }),
     ]);
-
     const productNames = await prisma.product.findMany({
       where: {
         organizationId: req.user.organizationId,
@@ -199,7 +205,9 @@ const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => 
     const currentRevenue = currentSales._sum.totalAmount ?? 0;
     const previousRevenue = previousSales._sum.totalAmount ?? 0;
 
-    const branchNames = new Map(branches.map((branch) => [branch.id, branch.name]));
+    const branchNames = new Map(
+      branches.map((branch) => [branch.id, branch.name]),
+    );
     const lowStock = stockRows
       .filter(
         (stock) =>
@@ -220,7 +228,8 @@ const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => 
         currentPeriodStart: currentPeriodStart.toISOString(),
         periodEnd: periodEnd.toISOString(),
         previousPeriodStart: previousPeriodStart.toISOString(),
-        comparison: "The current 30-day period compared with the prior 30 days.",
+        comparison:
+          "The current 30-day period compared with the prior 30 days.",
       },
       branchScope: {
         branchCount: branches.length,
@@ -271,6 +280,60 @@ const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => 
       },
     };
 
+    const wantsStream = req.headers.accept?.includes("text/event-stream");
+
+    if (wantsStream) {
+      let upstream: globalThis.Response;
+      try {
+        upstream = await streamAiService(
+          req.user.organizationId,
+          question,
+          businessContext,
+          history,
+        );
+      } catch (error) {
+        console.error(
+          "AI insight stream request failed:",
+          getSafeAiErrorDetails(error),
+        );
+        return res.status(503).json({
+          status: "failed",
+          message: "The AI service is temporarily unavailable.",
+        });
+      }
+
+      res.setHeader("Content-Type", "text/event-stream");
+      res.setHeader("Cache-Control", "no-cache");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders();
+
+      // Send verified business metrics immediately so the summary cards render right away
+      res.write(
+        `data: ${JSON.stringify({ type: "context", businessContext })}\n\n`,
+      );
+
+      const reader = upstream.body!.getReader();
+      const decoder = new TextDecoder();
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          res.write(decoder.decode(value, { stream: true }));
+        }
+      } catch (streamError) {
+        console.error("Error relaying AI stream:", streamError);
+        res.write(
+          `data: ${JSON.stringify({ type: "error", message: "Stream interrupted." })}\n\n`,
+        );
+      } finally {
+        res.end();
+      }
+      return;
+    }
+
+    // Fallback non-streaming JSON response
     let aiResponse: BusinessInsightResponse;
     try {
       aiResponse = await askAiService(
@@ -286,8 +349,7 @@ const askBusinessQuestion = async (req: AuthenticatedRequest, res: Response) => 
       );
       return res.status(503).json({
         status: "failed",
-        message:
-          "The AI service is unavailable. Check its URL, shared service token, and Ollama status.",
+        message: "The AI service is unavailable.",
       });
     }
 
