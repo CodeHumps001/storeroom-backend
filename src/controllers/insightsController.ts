@@ -118,8 +118,11 @@ const askBusinessQuestion = async (
       });
     }
 
-    // The chosen date windows are calculated here, not inferred by the model.
+    // Date windows calculated deterministically
     const periodEnd = new Date();
+    const todayStart = new Date(periodEnd);
+    todayStart.setHours(0, 0, 0, 0);
+    const last7DaysStart = new Date(periodEnd.getTime() - 7 * DAY_IN_MS);
     const currentPeriodStart = new Date(
       periodEnd.getTime() - INSIGHT_WINDOW_DAYS * DAY_IN_MS,
     );
@@ -131,6 +134,9 @@ const askBusinessQuestion = async (
     const [
       currentSales,
       previousSales,
+      todaySales,
+      last7DaysSales,
+      branchSalesRows,
       topProductRows,
       creditSummary,
       stockRows,
@@ -153,6 +159,34 @@ const askBusinessQuestion = async (
         _sum: { totalAmount: true },
         _count: { _all: true },
       }),
+      prisma.sale.aggregate({
+        where: {
+          organizationId: req.user.organizationId,
+          branchId: { in: branchIds },
+          createdAt: { gte: todayStart, lt: periodEnd },
+        },
+        _sum: { totalAmount: true },
+        _count: { _all: true },
+      }),
+      prisma.sale.aggregate({
+        where: {
+          organizationId: req.user.organizationId,
+          branchId: { in: branchIds },
+          createdAt: { gte: last7DaysStart, lt: periodEnd },
+        },
+        _sum: { totalAmount: true },
+        _count: { _all: true },
+      }),
+      prisma.sale.groupBy({
+        by: ["branchId"],
+        where: {
+          organizationId: req.user.organizationId,
+          branchId: { in: branchIds },
+          createdAt: { gte: currentPeriodStart, lt: periodEnd },
+        },
+        _sum: { totalAmount: true },
+        _count: { _all: true },
+      }),
       prisma.saleItem.groupBy({
         by: ["productId"],
         where: {
@@ -165,7 +199,7 @@ const askBusinessQuestion = async (
         },
         _sum: { quantity: true },
         orderBy: { _sum: { quantity: "desc" } },
-        take: 5,
+        take: 10,
       }),
       prisma.credit.aggregate({
         where: {
@@ -208,13 +242,23 @@ const askBusinessQuestion = async (
     const branchNames = new Map(
       branches.map((branch) => [branch.id, branch.name]),
     );
+    const branchSalesById = new Map(
+      branchSalesRows.map((row) => [
+        row.branchId,
+        {
+          saleCount: row._count._all,
+          revenue: Number((row._sum.totalAmount ?? 0).toFixed(2)),
+        },
+      ]),
+    );
+
     const lowStock = stockRows
       .filter(
         (stock) =>
           stock.quantity === 0 || stock.quantity <= stock.lowStockThreshold,
       )
       .sort((left, right) => left.quantity - right.quantity)
-      .slice(0, 10)
+      .slice(0, 15)
       .map((stock) => ({
         productName: stock.product.name,
         branchName: branchNames.get(stock.branchId) ?? "Accessible branch",
@@ -237,6 +281,14 @@ const askBusinessQuestion = async (
         includesAllAccessibleBranches: branchScope.allBranches,
       },
       sales: {
+        today: {
+          saleCount: todaySales._count._all,
+          revenue: Number((todaySales._sum.totalAmount ?? 0).toFixed(2)),
+        },
+        last7Days: {
+          saleCount: last7DaysSales._count._all,
+          revenue: Number((last7DaysSales._sum.totalAmount ?? 0).toFixed(2)),
+        },
         currentPeriod: {
           saleCount: currentSales._count._all,
           revenue: Number(currentRevenue.toFixed(2)),
@@ -254,6 +306,11 @@ const askBusinessQuestion = async (
                 ).toFixed(1),
               )
             : null,
+        byBranchLast30Days: branches.map((branch) => ({
+          branchName: branch.name,
+          saleCount: branchSalesById.get(branch.id)?.saleCount ?? 0,
+          revenue: branchSalesById.get(branch.id)?.revenue ?? 0,
+        })),
         topProducts: topProductRows.map((row) => ({
           productId: row.productId,
           productName: productNamesById.get(row.productId) ?? "Unknown product",
@@ -308,7 +365,6 @@ const askBusinessQuestion = async (
       res.setHeader("X-Accel-Buffering", "no");
       res.flushHeaders();
 
-      // Send verified business metrics immediately so the summary cards render right away
       res.write(
         `data: ${JSON.stringify({ type: "context", businessContext })}\n\n`,
       );
@@ -333,7 +389,6 @@ const askBusinessQuestion = async (
       return;
     }
 
-    // Fallback non-streaming JSON response
     let aiResponse: BusinessInsightResponse;
     try {
       aiResponse = await askAiService(
